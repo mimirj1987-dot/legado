@@ -626,6 +626,9 @@
     <string name="assists_key_config">辅助按键配置</string>
     <string name="sys_tts_config">系统tts设置</string>
     <string name="sys_tts_config_summary">打开系统tts设置界面</string>
+    <string name="system_voice">システム音声</string>
+    <string name="system_voice_default">システムのデフォルトに従う</string>
+    <string name="system_voice_empty">インストール済みの音声が見つかりません。システム設定で音声をダウンロードしてください。</string>
     <string name="all_bookmark">すべてのブックマーク</string>
     <string name="change_source_batch">批量换源</string>
     <string name="book_type_different">书籍类型不一样</string>

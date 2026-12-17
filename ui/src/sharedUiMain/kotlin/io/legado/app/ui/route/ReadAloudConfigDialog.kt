@@ -19,8 +19,11 @@ import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.storage.BackupFileOps
 import io.legado.app.help.tts.OneShotTts
+import io.legado.app.help.tts.SystemTtsVoice
+import io.legado.app.help.tts.TtsEngineProvider
 import io.legado.app.ui.book.read.config.ReadAloudConfigScreen
 import io.legado.app.ui.book.read.config.SpeakEngineDialog
+import io.legado.app.ui.book.read.config.SystemVoiceDialog
 import io.legado.app.ui.compose.component.AppDialogScaffold
 import io.legado.app.ui.compose.component.AppDialogSizes
 import io.legado.app.ui.root.FileFilter
@@ -45,6 +48,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.aloud_config
 import legado.ui.generated.resources.system_tts
+import legado.ui.generated.resources.system_voice_default
 import org.jetbrains.compose.resources.stringResource
 
 /**
@@ -106,6 +110,27 @@ private fun ReadAloudConfigContent(
     var showSpeakEngineDialog by remember { mutableStateOf(false) }
     var showTtsUrlInput by remember { mutableStateOf(false) }
 
+    // 系统语音选择：只在平台引擎支持枚举时出现（当前 iOS），实时枚举设备上已安装的语音
+    val ttsEngine = remember { TtsEngineProvider.get() }
+    val supportsSystemVoice = ttsEngine?.supportsVoiceSelection == true
+    var systemVoices by remember(ttsEngine) {
+        mutableStateOf<List<SystemTtsVoice>>(
+            if (supportsSystemVoice) ttsEngine.availableVoices() else emptyList()
+        )
+    }
+    var selectedVoiceId by remember {
+        mutableStateOf(pref.getString(PreferKey.ttsVoice, "").ifBlank { null })
+    }
+    var showSystemVoiceDialog by remember { mutableStateOf(false) }
+    val systemVoiceDefault = stringResource(Res.string.system_voice_default)
+    val systemVoiceSummary = remember(selectedVoiceId, systemVoices, systemVoiceDefault) {
+        selectedVoiceId?.let { id ->
+            systemVoices.firstOrNull { it.id == id }
+                ?.let { "${it.name} · ${it.language}" }
+                ?: id
+        } ?: systemVoiceDefault
+    }
+
     // 朗读试听器 (行/编辑器测试共用; 关闭对话框时停声)
     // 一次性朗读器 (行/编辑器试听共用, 强制指定引擎不走配置; 关闭对话框时停声)
     val oneShotTts = remember { OneShotTts() }
@@ -144,6 +169,16 @@ private fun ReadAloudConfigContent(
         speakEngineSummary = speakEngineSummary,
         onTtsEngine = { showSpeakEngineDialog = true },
         onSysTtsConfig = onSysTtsConfig,
+        systemVoiceSummary = systemVoiceSummary,
+        onSystemVoice = if (supportsSystemVoice) {
+            {
+                // 每次打开都重新枚举，系统设置里新下载的语音包无需重启 App 即可出现
+                systemVoices = TtsEngineProvider.get()?.availableVoices().orEmpty()
+                showSystemVoiceDialog = true
+            }
+        } else {
+            null
+        },
     )
 
     if (showSpeakEngineDialog) {
@@ -186,6 +221,19 @@ private fun ReadAloudConfigContent(
                 pushExportDispatch("httpTts.json", GSON.toJson(engines), "application/json")
             },
             onDismiss = { showSpeakEngineDialog = false },
+        )
+    }
+
+    if (showSystemVoiceDialog) {
+        SystemVoiceDialog(
+            voices = systemVoices,
+            selectedVoiceId = selectedVoiceId,
+            onSelectVoice = { voiceId ->
+                selectedVoiceId = voiceId
+                pref.putString(PreferKey.ttsVoice, voiceId.orEmpty())
+                showSystemVoiceDialog = false
+            },
+            onDismiss = { showSystemVoiceDialog = false },
         )
     }
 

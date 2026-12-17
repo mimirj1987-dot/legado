@@ -639,6 +639,9 @@
     <string name="assists_key_config">輔助按鍵配置</string>
     <string name="sys_tts_config">系統 TTS 設定</string>
     <string name="sys_tts_config_summary">開啟系統 TTS 設定介面</string>
+    <string name="system_voice">系統語音</string>
+    <string name="system_voice_default">跟隨系統預設</string>
+    <string name="system_voice_empty">找不到已安裝的語音，請在系統設定中下載語音套件。</string>
     <string name="all_bookmark">所有書籤</string>
     <string name="change_source_batch">批次換源</string>
     <string name="book_type_different">書籍類型不一樣</string>

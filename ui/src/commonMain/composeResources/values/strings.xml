@@ -88,6 +88,9 @@
     <string name="speak_engine">Speak Engine</string>
     <string name="sys_tts_config">System tts Settings</string>
     <string name="sys_tts_config_summary">Open the system tts settings interface</string>
+    <string name="system_voice">System voice</string>
+    <string name="system_voice_default">Follow system default</string>
+    <string name="system_voice_empty">No installed voices found. Download voices in system settings.</string>
     <string name="chapter_list">Chapters</string>
     <string name="bookmark">Bookmarks</string>
     <string name="export">Export</string>

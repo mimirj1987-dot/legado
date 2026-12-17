@@ -33,6 +33,12 @@ object PreferKey {
     const val ttsEngine = "appTtsEngine"
     const val ttsFollowSys = "ttsFollowSys"
     const val ttsSpeechRate = "ttsSpeechRate"
+
+    /**
+     * 用户在 App 内手动指定的系统 TTS 语音标识（iOS 为 AVSpeechSynthesisVoice.identifier）。
+     * 空串 = 跟随系统默认；具体解析与兜底由各平台系统 TTS 引擎负责。
+     */
+    const val ttsVoice = "ttsVoice"
     const val prevKeys = "prevKeyCodes"
     const val nextKeys = "nextKeyCodes"
     const val showDiscovery = "showDiscovery"

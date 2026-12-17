@@ -630,6 +630,9 @@
     <string name="assists_key_config">Cấu hình phím phụ</string>
     <string name="sys_tts_config">Cài đặt TTS hệ thống</string>
     <string name="sys_tts_config_summary">Mở giao diện cài đặt TTS hệ thống</string>
+    <string name="system_voice">Giọng nói hệ thống</string>
+    <string name="system_voice_default">Theo mặc định của hệ thống</string>
+    <string name="system_voice_empty">Không tìm thấy giọng nói đã cài đặt. Hãy tải giọng nói trong cài đặt hệ thống.</string>
     <string name="all_bookmark">Tất cả dấu trang</string>
     <string name="change_source_batch">Đổi nguồn hàng loạt</string>
     <string name="book_type_different">Loại sách khác nhau</string>

@@ -96,7 +96,9 @@ kotlin {
                         // Incompatible Binary Configuration (既无优化也无调试符号); debug 二进制不变.
                         // 代价: 全量 LTO 的 DevirtualizationAnalysis 峰值堆 >10g, 3 核 / 7G 的
                         // 标准 macos runner 需据实测调低并行或换大内存 runner 才能过
-                        optimized = name == "releaseFramework"
+                        optimized = false
+                        // 构建提速：Release 框架不启用 LTO，但保留调试信息以满足 KGP 配置约束
+                        debuggable = true
                     }
                 }
                 // 方向请求的高版本 UIKit API 由 clang 编译 (弱链接), 见 src/cinterop/sceneorientation.def

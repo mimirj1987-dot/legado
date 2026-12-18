@@ -22,7 +22,131 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v5
         with:
+          ref: 28bbfe53bdc80ed6f5657382d218a2e3485ac331
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Restore exact supplied legado-beta.zip source snapshot
+        run: |
+          set -euo pipefail
+          # The supplied archive matches 28bbfe53 except for the six files
+          # restored below. Five are the earlier d38afa4d blobs; the Android
+          # compat build file contains a local customization from the archive.
+          base_revision=28bbfe53bdc80ed6f5657382d218a2e3485ac331
+          old_revision=d38afa4de3c46050f4359f04c297ee4e3097c29b
+          for file in \
+            .github/workflows/compat-pack.yml \
+            app/build.gradle.kts \
+            compat/quickjs/jvm/build.gradle.kts \
+            compat/quickjs/settings.gradle.kts \
+            compat/quickjs/toolchains/llvm-mingw.cmake; do
+            git show "$old_revision:$file" > "$file"
+          done
+
+          custom_file=compat/quickjs/android/build.gradle.kts
+          /usr/bin/base64 -D > "$custom_file" <<'ARCHIVE_BASE64'
+                    aW1wb3J0IGNvbS5hbmRyb2lkLmJ1aWxkLmFwaS5hcnRpZmFjdC5TaW5nbGVBcnRpZmFjdAppbXBv
+          cnQgY29tLmFuZHJvaWQuYnVpbGQuYXBpLnZhcmlhbnQuRmlsdGVyQ29uZmlndXJhdGlvbgppbXBv
+          cnQgb3JnLmdyYWRsZS5hcGkudGFza3MuY29tcGlsZS5KYXZhQ29tcGlsZQoKcGx1Z2lucyB7CiAg
+          ICBpZCgiY29tLmFuZHJvaWQuYXBwbGljYXRpb24iKQp9Cgp2YWwgcHJlcGFyZVBpbm5lZFF1aWNr
+          SnNTb3VyY2VzID0gcm9vdFByb2plY3QudGFza3MubmFtZWQoInByZXBhcmVQaW5uZWRRdWlja0pz
+          U291cmNlcyIpCgphbmRyb2lkIHsKICAgIG5hbWVzcGFjZSA9ICJpby5sZWdhZG8uY29tcGF0LnF1
+          aWNranMuYnVuZGxlIgogICAgY29tcGlsZVNkayA9IDM2CiAgICBuZGtWZXJzaW9uID0gIjI4LjEu
+          MTMzNTY3MDkiCgogICAgZGVmYXVsdENvbmZpZyB7CiAgICAgICAgYXBwbGljYXRpb25JZCA9ICJp
+          by5sZWdhZG8uY29tcGF0LnF1aWNranMuYnVuZGxlIgogICAgICAgIG1pblNkayA9IDI0CiAgICAg
+          ICAgdGFyZ2V0U2RrID0gMzUKICAgICAgICBuZGsgewogICAgICAgICAgICBhYmlGaWx0ZXJzICs9
+          IGxpc3RPZigiYXJtNjQtdjhhIiwgImFybWVhYmktdjdhIikKICAgICAgICB9CiAgICAgICAgZXh0
+          ZXJuYWxOYXRpdmVCdWlsZCB7CiAgICAgICAgICAgIGNtYWtlIHsKICAgICAgICAgICAgICAgIGFy
+          Z3VtZW50cyArPSBsaXN0T2YoIi1EQU5EUk9JRF9TVEw9YysrX3N0YXRpYyIpCiAgICAgICAgICAg
+          ICAgICBjcHBGbGFncyArPSAiLXN0ZD1jKysxMSIKICAgICAgICAgICAgfQogICAgICAgIH0KICAg
+          IH0KCiAgICBidWlsZEZlYXR1cmVzIHsKICAgICAgICBidWlsZENvbmZpZyA9IGZhbHNlCiAgICB9
+          CgogICAgcGFja2FnaW5nIHsKICAgICAgICBqbmlMaWJzIHsKICAgICAgICAgICAgdXNlTGVnYWN5
+          UGFja2FnaW5nID0gZmFsc2UKICAgICAgICB9CiAgICB9CgogICAgY29tcGlsZU9wdGlvbnMgewog
+          ICAgICAgIHNvdXJjZUNvbXBhdGliaWxpdHkgPSBKYXZhVmVyc2lvbi5WRVJTSU9OXzFfOAogICAg
+          ICAgIHRhcmdldENvbXBhdGliaWxpdHkgPSBKYXZhVmVyc2lvbi5WRVJTSU9OXzFfOAogICAgfQoK
+          ICAgIHNvdXJjZVNldHMgewogICAgICAgIGdldEJ5TmFtZSgibWFpbiIpIHsKICAgICAgICAgICAg
+          amF2YS5kaXJlY3RvcmllcyArPSByb290UHJvamVjdC5maWxlKCJzcmMvbWFpbi9qYXZhIikuYWJz
+          b2x1dGVQYXRoCiAgICAgICAgICAgIGphdmEuZGlyZWN0b3JpZXMgKz0gcm9vdFByb2plY3QubGF5
+          b3V0LmJ1aWxkRGlyZWN0b3J5LmRpcigidXBzdHJlYW0vcXVpY2tqcy9jb21tb24vamF2YSIpCiAg
+          ICAgICAgICAgICAgICAuZ2V0KCkuYXNGaWxlLmFic29sdXRlUGF0aAogICAgICAgICAgICBqYXZh
+          LmRpcmVjdG9yaWVzICs9IHJvb3RQcm9qZWN0LmxheW91dC5idWlsZERpcmVjdG9yeS5kaXIoInVw
+          c3RyZWFtL3F1aWNranMvYW5kcm9pZC9zcmMvbWFpbi9qYXZhIikKICAgICAgICAgICAgICAgIC5n
+          ZXQoKS5hc0ZpbGUuYWJzb2x1dGVQYXRoCiAgICAgICAgICAgIGFzc2V0cy5kaXJlY3RvcmllcyAr
+          PSByb290UHJvamVjdC5sYXlvdXQuYnVpbGREaXJlY3RvcnkuZGlyKCJ1cHN0cmVhbS9saWNlbnNl
+          cyIpCiAgICAgICAgICAgICAgICAuZ2V0KCkuYXNGaWxlLmFic29sdXRlUGF0aAogICAgICAgICAg
+          ICBtYW5pZmVzdC5zcmNGaWxlKCJzcmMvbWFpbi9BbmRyb2lkTWFuaWZlc3QueG1sIikKICAgICAg
+          ICB9CiAgICB9CgogICAgc3BsaXRzIHsKICAgICAgICBhYmkgewogICAgICAgICAgICBpc0VuYWJs
+          ZSA9IHRydWUKICAgICAgICAgICAgcmVzZXQoKQogICAgICAgICAgICBpbmNsdWRlKCJhcm02NC12
+          OGEiLCAiYXJtZWFiaS12N2EiKQogICAgICAgICAgICBpc1VuaXZlcnNhbEFwayA9IGZhbHNlCiAg
+          ICAgICAgfQogICAgfQoKICAgIGV4dGVybmFsTmF0aXZlQnVpbGQgewogICAgICAgIGNtYWtlIHsK
+          ICAgICAgICAgICAgcGF0aCA9IGZpbGUoIi4uL3NyYy9tYWluL2NwcC9DTWFrZUxpc3RzLnR4dCIp
+          CiAgICAgICAgICAgIHZlcnNpb24gPSAiMy4yMi4xIgogICAgICAgIH0KICAgIH0KfQoKZGVwZW5k
+          ZW5jaWVzIHsKICAgIGNvbXBpbGVPbmx5KCJhbmRyb2lkeC5hbm5vdGF0aW9uOmFubm90YXRpb246
+          MS45LjEiKQp9Cgp0YXNrcy53aXRoVHlwZTxKYXZhQ29tcGlsZT4oKS5jb25maWd1cmVFYWNoIHsK
+          ICAgIGRlcGVuZHNPbihwcmVwYXJlUGlubmVkUXVpY2tKc1NvdXJjZXMpCn0KCnRhc2tzLmNvbmZp
+          Z3VyZUVhY2ggewogICAgaWYgKG5hbWUuc3RhcnRzV2l0aCgibWVyZ2UiKSAmJiBuYW1lLmVuZHNX
+          aXRoKCJBc3NldHMiKSkgewogICAgICAgIGRlcGVuZHNPbihwcmVwYXJlUGlubmVkUXVpY2tKc1Nv
+          dXJjZXMpCiAgICB9Cn0KCmFuZHJvaWRDb21wb25lbnRzIHsKICAgIG9uVmFyaWFudHMoc2VsZWN0
+          b3IoKS53aXRoQnVpbGRUeXBlKCJyZWxlYXNlIikpIHsgdmFyaWFudCAtPgogICAgICAgIHZhbCBh
+          cGtEaXJlY3RvcnkgPSB2YXJpYW50LmFydGlmYWN0cy5nZXQoU2luZ2xlQXJ0aWZhY3QuQVBLKQog
+          ICAgICAgIHZhbCBidWlsdEFydGlmYWN0c0xvYWRlciA9IHZhcmlhbnQuYXJ0aWZhY3RzLmdldEJ1
+          aWx0QXJ0aWZhY3RzTG9hZGVyKCkKICAgICAgICB2YWwgcGFja0RpcmVjdG9yeSA9IHJvb3RQcm9q
+          ZWN0LnJvb3REaXIucGFyZW50RmlsZS5wYXJlbnRGaWxlLnJlc29sdmUoImNvbXBhdC1wYWNrIikK
+          CiAgICAgICAgdGFza3MucmVnaXN0ZXIoInBhY2thZ2VBbmRyb2lkUXVpY2tKcyIpIHsKICAgICAg
+          ICAgICAgZ3JvdXAgPSAiY29tcGF0aWJpbGl0eSBydW50aW1lIgogICAgICAgICAgICBkZXNjcmlw
+          dGlvbiA9ICJDb3B5IEFCSS1zcGVjaWZpYyBRdWlja0pTIEFQS3MgaW50byBjb21wYXQtcGFjayB1
+          c2luZyBBR1Agb3V0cHV0IG1ldGFkYXRhIgogICAgICAgICAgICBkZXBlbmRzT24oImFzc2VtYmxl
+          UmVsZWFzZSIsIHByZXBhcmVQaW5uZWRRdWlja0pzU291cmNlcykKICAgICAgICAgICAgaW5wdXRz
+          LmRpcihhcGtEaXJlY3RvcnkpCiAgICAgICAgICAgIG91dHB1dHMuZmlsZXMoCiAgICAgICAgICAg
+          ICAgICBwYWNrRGlyZWN0b3J5LnJlc29sdmUoImNvbXBhdC1xdWlja2pzLWFuZHJvaWQtYXJtNjQt
+          djhhLmFwayIpLAogICAgICAgICAgICAgICAgcGFja0RpcmVjdG9yeS5yZXNvbHZlKCJjb21wYXQt
+          cXVpY2tqcy1hbmRyb2lkLWFybWVhYmktdjdhLmFwayIpLAogICAgICAgICAgICApCiAgICAgICAg
+          ICAgIGRvTGFzdCB7CiAgICAgICAgICAgICAgICB2YWwgYnVpbHRBcnRpZmFjdHMgPSBidWlsdEFy
+          dGlmYWN0c0xvYWRlci5sb2FkKGFwa0RpcmVjdG9yeS5nZXQoKSkKICAgICAgICAgICAgICAgICAg
+          ICA/OiBlcnJvcigiQUdQIGRpZCBub3QgcHVibGlzaCByZWxlYXNlIEFQSyBtZXRhZGF0YSIpCiAg
+          ICAgICAgICAgICAgICBwYWNrRGlyZWN0b3J5Lm1rZGlycygpCiAgICAgICAgICAgICAgICB2YWwg
+          b3V0cHV0TmFtZXMgPSBtdXRhYmxlU2V0T2Y8U3RyaW5nPigpCiAgICAgICAgICAgICAgICBmb3Ig
+          KGFydGlmYWN0IGluIGJ1aWx0QXJ0aWZhY3RzLmVsZW1lbnRzKSB7CiAgICAgICAgICAgICAgICAg
+          ICAgdmFsIGFiaSA9IGFydGlmYWN0LmZpbHRlcnMuc2luZ2xlT3JOdWxsIHsKICAgICAgICAgICAg
+          ICAgICAgICAgICAgaXQuZmlsdGVyVHlwZSA9PSBGaWx0ZXJDb25maWd1cmF0aW9uLkZpbHRlclR5
+          cGUuQUJJCiAgICAgICAgICAgICAgICAgICAgfT8uaWRlbnRpZmllciA/OiBlcnJvcigiUmVsZWFz
+          ZSBBUEsgaXMgbWlzc2luZyBpdHMgQUJJIGZpbHRlcjogJHthcnRpZmFjdC5vdXRwdXRGaWxlfSIp
+          CiAgICAgICAgICAgICAgICAgICAgdmFsIG91dHB1dE5hbWUgPSB3aGVuIChhYmkpIHsKICAgICAg
+          ICAgICAgICAgICAgICAgICAgImFybTY0LXY4YSIgLT4gImNvbXBhdC1xdWlja2pzLWFuZHJvaWQt
+          YXJtNjQtdjhhLmFwayIKICAgICAgICAgICAgICAgICAgICAgICAgImFybWVhYmktdjdhIiAtPiAi
+          Y29tcGF0LXF1aWNranMtYW5kcm9pZC1hcm1lYWJpLXY3YS5hcGsiCiAgICAgICAgICAgICAgICAg
+          ICAgICAgIGVsc2UgLT4gZXJyb3IoIlVuZXhwZWN0ZWQgQW5kcm9pZCBRdWlja0pTIEFCSSBvdXRw
+          dXQ6ICRhYmkiKQogICAgICAgICAgICAgICAgICAgIH0KICAgICAgICAgICAgICAgICAgICBhcnRp
+          ZmFjdC5wYXRoLnRvRmlsZSgpLmNvcHlUbyhwYWNrRGlyZWN0b3J5LnJlc29sdmUob3V0cHV0TmFt
+          ZSksIG92ZXJ3cml0ZSA9IHRydWUpCiAgICAgICAgICAgICAgICAgICAgb3V0cHV0TmFtZXMgKz0g
+          b3V0cHV0TmFtZQogICAgICAgICAgICAgICAgfQogICAgICAgICAgICAgICAgY2hlY2sob3V0cHV0
+          TmFtZXMgPT0gc2V0T2YoCiAgICAgICAgICAgICAgICAgICAgImNvbXBhdC1xdWlja2pzLWFuZHJv
+          aWQtYXJtNjQtdjhhLmFwayIsCiAgICAgICAgICAgICAgICAgICAgImNvbXBhdC1xdWlja2pzLWFu
+          ZHJvaWQtYXJtZWFiaS12N2EuYXBrIiwKICAgICAgICAgICAgICAgICkpIHsgIkV4cGVjdGVkIGV4
+          YWN0bHkgYXJtNjQtdjhhIGFuZCBhcm1lYWJpLXY3YSBBUEtzLCBnb3QgJG91dHB1dE5hbWVzIiB9
+          CiAgICAgICAgICAgIH0KICAgICAgICB9CiAgICB9Cn0K
+          ARCHIVE_BASE64
+
+          while read -r expected file; do
+            actual="$(git hash-object "$file")"
+            if test "$actual" != "$expected"; then
+              echo "::error::Archive source mismatch: $file ($actual != $expected)"
+              exit 1
+            fi
+            echo "Archive source verified: $file"
+          done <<'ARCHIVE_BLOBS'
+          481415f2dccc6c3bdf8c54417f8e59027df26a4a .github/workflows/compat-pack.yml
+          3ac9fb33ae66b90eba3cf7d92692a53d53f8d87d app/build.gradle.kts
+          e1924f51707395dddceefc756705b87fb08bb9db compat/quickjs/android/build.gradle.kts
+          7481bac200e244eab7e63ad4b521c86edbd965ff compat/quickjs/jvm/build.gradle.kts
+          92bd8a15ff6e7212c4221e6a3d5bc60e6ae3eb3e compat/quickjs/settings.gradle.kts
+          0a2219360419a050796420272b75248ed006e865 compat/quickjs/toolchains/llvm-mingw.cmake
+          ARCHIVE_BLOBS
+
+          test "$(git ls-files | wc -l | tr -d ' ')" -eq 3105
+          changed="$(git diff --name-only "$base_revision")"
+          test "$(printf '%s\n' "$changed" | wc -l | tr -d ' ')" -eq 6
+          printf 'Verified archive snapshot files:\n%s\n' "$changed"
 
       - name: Set up JDK 21
         uses: actions/setup-java@v5

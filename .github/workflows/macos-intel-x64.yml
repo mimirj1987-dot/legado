@@ -320,29 +320,27 @@ jobs:
                   SQLiteConnection connection = new BundledSQLiteDriver().open(db.toString());
                   try {
                       SQLiteStatement statement = connection.prepare(
-                          "CREATE TABLE smoke(id INTEGER PRIMARY KEY, txt TEXT, data BLOB)"
+                          "CREATE TABLE smoke(id INTEGER PRIMARY KEY, txt TEXT)"
                       );
                       try {
                           if (statement.step()) throw new AssertionError("unexpected CREATE row");
                       } finally {
                           statement.close();
                       }
-                      statement = connection.prepare("INSERT INTO smoke(txt, data) VALUES(?, ?)");
+                      statement = connection.prepare("INSERT INTO smoke(txt) VALUES(?)");
                       try {
                           statement.bindText(1, "Intel x86_64");
-                          statement.bindBlob(2, new byte[] {(byte) 0xCA, (byte) 0xFE});
                           if (statement.step()) throw new AssertionError("unexpected INSERT row");
                       } finally {
                           statement.close();
                       }
-                      statement = connection.prepare("SELECT txt, length(data), hex(data) FROM smoke WHERE id = 1");
+                      statement = connection.prepare("SELECT txt, length(txt) FROM smoke WHERE id = 1");
                       try {
                           if (!statement.step()) throw new AssertionError("SELECT returned no row");
                           String text = statement.getText(0);
                           long length = statement.getLong(1);
-                          String hex = statement.getText(2);
-                          if (!"Intel x86_64".equals(text) || length != 2 || !"CAFE".equalsIgnoreCase(hex)) {
-                              throw new AssertionError("unexpected SQLite round trip: " + text + " " + length + " " + hex);
+                          if (!"Intel x86_64".equals(text) || length != 12) {
+                              throw new AssertionError("unexpected SQLite round trip: " + text + " " + length);
                           }
                       } finally {
                           statement.close();

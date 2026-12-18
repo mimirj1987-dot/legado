@@ -148,6 +148,84 @@ jobs:
           test "$(printf '%s\n' "$changed" | wc -l | tr -d ' ')" -eq 6
           printf 'Verified archive snapshot files:\n%s\n' "$changed"
 
+      - name: Stage Intel x86_64 SQLite native library
+        env:
+          SQLITE_MAVEN_BASE: https://dl.google.com/dl/android/maven2/androidx/sqlite/sqlite-bundled-jvm
+        run: |
+          set -euo pipefail
+          # androidx.sqlite 2.7.0 is required by Room 3.0.1, but its bundled
+          # JVM artifact dropped the macOS x86_64 native library. Restore the
+          # x86_64 slice from the official 2.6.2 artifact in a local Maven
+          # overlay; the 2.7.0 Java/JNI ABI is unchanged.
+          maven_dir="$RUNNER_TEMP/legado-intel-maven"
+          version_dir="$maven_dir/androidx/sqlite/sqlite-bundled-jvm/2.7.0"
+          stage_dir="$RUNNER_TEMP/legado-sqlite-stage"
+          mkdir -p "$version_dir" "$stage_dir"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "$SQLITE_MAVEN_BASE/2.7.0/sqlite-bundled-jvm-2.7.0.jar" \
+            -o "$stage_dir/sqlite-bundled-jvm-2.7.0-original.jar"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "$SQLITE_MAVEN_BASE/2.7.0/sqlite-bundled-jvm-2.7.0.pom" \
+            -o "$version_dir/sqlite-bundled-jvm-2.7.0.pom"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "$SQLITE_MAVEN_BASE/2.6.2/sqlite-bundled-jvm-2.6.2.jar" \
+            -o "$stage_dir/sqlite-bundled-jvm-2.6.2.jar"
+
+          SQLITE_STAGE="$stage_dir" SQLITE_VERSION_DIR="$version_dir" python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          import shutil
+          import zipfile
+
+          stage = Path(os.environ["SQLITE_STAGE"])
+          version_dir = Path(os.environ["SQLITE_VERSION_DIR"])
+          original = stage / "sqlite-bundled-jvm-2.7.0-original.jar"
+          donor = stage / "sqlite-bundled-jvm-2.6.2.jar"
+          patched = version_dir / "sqlite-bundled-jvm-2.7.0.jar"
+
+          def sha256(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+
+          assert sha256(original) == "66e531b5bf45c8c47d8ca443642588577ff027e610b3fb8b6500a0958f4f12e4"
+          assert sha256(donor) == "e61efb0647288b486e595950724cc53c4f15eeeca03ce2184751d02de3cfaa17"
+          entry = "natives/osx_x64/libsqliteJni.dylib"
+          with zipfile.ZipFile(donor) as archive:
+              dylib = archive.read(entry)
+          assert hashlib.sha256(dylib).hexdigest() == "d1d0860a6c49547f2c51375a65b24f32dbfbc831e86ab247b0a5ffb75250edf1"
+          assert dylib[:4] == b"\xcf\xfa\xed\xfe"
+
+          shutil.copyfile(original, patched)
+          with zipfile.ZipFile(patched, "a", compression=zipfile.ZIP_DEFLATED) as archive:
+              assert entry not in archive.namelist()
+              info = zipfile.ZipInfo(entry, date_time=(2026, 1, 1, 0, 0, 0))
+              info.compress_type = zipfile.ZIP_DEFLATED
+              info.external_attr = 0o644 << 16
+              archive.writestr(info, dylib)
+          with zipfile.ZipFile(patched) as archive:
+              assert archive.testzip() is None
+              assert archive.read(entry) == dylib
+              assert len(archive.namelist()) == len(set(archive.namelist()))
+          print("Patched SQLite jar SHA-256:", sha256(patched))
+          PY
+
+          cat > "$RUNNER_TEMP/legado-intel.init.gradle" <<'GRADLE'
+          gradle.settingsEvaluated { settings ->
+              def repoDir = System.getenv("LEGADO_INTEL_MAVEN")
+              if (repoDir == null) {
+                  throw new GradleException("LEGADO_INTEL_MAVEN is required for the Intel build")
+              }
+              settings.dependencyResolutionManagement.repositories.exclusiveContent {
+                  forRepository {
+                      maven { url = new File(repoDir).toURI() }
+                  }
+                  filter { includeModule("androidx.sqlite", "sqlite-bundled-jvm") }
+              }
+          }
+          GRADLE
+          echo "LEGADO_INTEL_MAVEN=$maven_dir" >> "$GITHUB_ENV"
+          echo "LEGADO_INTEL_INIT_SCRIPT=$RUNNER_TEMP/legado-intel.init.gradle" >> "$GITHUB_ENV"
+
       - name: Set up JDK 21
         uses: actions/setup-java@v5
         with:
@@ -164,7 +242,7 @@ jobs:
           echo "Java architecture: $(java -XshowSettings:properties -version 2>&1 | awk -F'= ' '/os.arch/{print $2; exit}')"
           test "$(uname -m)" = "x86_64"
           chmod +x ./gradlew
-          ./gradlew :desktop:packageReleaseDmg -PappVersion="$APP_VERSION" --build-cache --parallel --daemon --warning-mode all --stacktrace
+          ./gradlew --init-script "$LEGADO_INTEL_INIT_SCRIPT" :desktop:packageReleaseDmg -PappVersion="$APP_VERSION" --build-cache --parallel --daemon --warning-mode all --stacktrace
 
       - name: Verify x86_64 binaries and collect DMG
         run: |
@@ -190,11 +268,16 @@ jobs:
           launcher="$app/Contents/MacOS/$executable"
           runtime_java="$(find "$app/Contents/runtime" -type f -name java -perm -111 -print -quit)"
           quickjs="$(find "$app" -type f -name liblegado_quickjs.dylib -print -quit)"
+          sqlite_jar="$(find "$app" -type f -name 'sqlite-bundled-jvm*.jar' -print -quit)"
           test -x "$launcher"
           test -x "$runtime_java"
           test -f "$quickjs"
+          test -f "$sqlite_jar"
+          sqlite_native="$RUNNER_TEMP/sqliteJni-x64.dylib"
+          unzip -p "$sqlite_jar" natives/osx_x64/libsqliteJni.dylib > "$sqlite_native"
+          test -s "$sqlite_native"
 
-          for binary in "$launcher" "$runtime_java" "$quickjs"; do
+          for binary in "$launcher" "$runtime_java" "$quickjs" "$sqlite_native"; do
             archs="$(lipo -archs "$binary")"
             echo "$archs  $binary"
             case " $archs " in
@@ -205,6 +288,67 @@ jobs:
                 ;;
             esac
           done
+
+          # Execute the packaged SQLite driver on the native x86_64 JRE. This
+          # catches missing or incompatible native slices, not just bad lipo output.
+          jar_list=""
+          while IFS= read -r jar; do
+            jar_list="${jar_list:+$jar_list:}$jar"
+          done < <(find "$app" -type f -name '*.jar' -print)
+          test -n "$jar_list"
+          mkdir -p "$RUNNER_TEMP/sqlite-smoke-classes"
+          cat > "$RUNNER_TEMP/SqliteX64Smoke.java" <<'JAVA'
+          import androidx.sqlite.SQLiteConnection;
+          import androidx.sqlite.SQLiteStatement;
+          import androidx.sqlite.driver.bundled.BundledSQLiteDriver;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+
+          public final class SqliteX64Smoke {
+              public static void main(String[] args) throws Exception {
+                  Path db = Path.of(args[0]);
+                  Files.deleteIfExists(db);
+                  SQLiteConnection connection = new BundledSQLiteDriver().open(db.toString());
+                  try {
+                      SQLiteStatement statement = connection.prepare(
+                          "CREATE TABLE smoke(id INTEGER PRIMARY KEY, txt TEXT, data BLOB)"
+                      );
+                      try {
+                          if (statement.step()) throw new AssertionError("unexpected CREATE row");
+                      } finally {
+                          statement.close();
+                      }
+                      statement = connection.prepare("INSERT INTO smoke(txt, data) VALUES(?, ?)");
+                      try {
+                          statement.bindText(1, "Intel x86_64");
+                          statement.bindBlob(2, new byte[] {(byte) 0xCA, (byte) 0xFE});
+                          if (statement.step()) throw new AssertionError("unexpected INSERT row");
+                      } finally {
+                          statement.close();
+                      }
+                      statement = connection.prepare("SELECT txt, length(data), hex(data) FROM smoke WHERE id = 1");
+                      try {
+                          if (!statement.step()) throw new AssertionError("SELECT returned no row");
+                          String text = statement.getText(0);
+                          long length = statement.getLong(1);
+                          String hex = statement.getText(2);
+                          if (!"Intel x86_64".equals(text) || length != 2 || !"CAFE".equalsIgnoreCase(hex)) {
+                              throw new AssertionError("unexpected SQLite round trip: " + text + " " + length + " " + hex);
+                          }
+                      } finally {
+                          statement.close();
+                      }
+                  } finally {
+                      connection.close();
+                  }
+                  Files.deleteIfExists(db);
+                  System.out.println("SQLITE_X64_SMOKE_OK");
+              }
+          }
+          JAVA
+          javac -encoding UTF-8 -cp "$jar_list" -d "$RUNNER_TEMP/sqlite-smoke-classes" "$RUNNER_TEMP/SqliteX64Smoke.java"
+          "$runtime_java" -cp "$RUNNER_TEMP/sqlite-smoke-classes:$jar_list" SqliteX64Smoke "$RUNNER_TEMP/legado-sqlite-smoke.db" | tee "$RUNNER_TEMP/sqlite-smoke.log"
+          grep -q '^SQLITE_X64_SMOKE_OK$' "$RUNNER_TEMP/sqlite-smoke.log"
 
           hdiutil detach "$mountpoint" >/dev/null
           trap - EXIT

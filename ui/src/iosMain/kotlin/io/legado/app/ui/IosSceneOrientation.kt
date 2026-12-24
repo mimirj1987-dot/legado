@@ -39,8 +39,11 @@ import platform.UIKit.UIWindowScene
 internal fun landscapeMask(): ULong = UIInterfaceOrientationMaskLandscape
 
 /**
- * 恢复/跟随系统的方向集合 = 本应用 Info.plist 声明的全集 (iPhone: 竖屏 + 两横向 = 26,
- * iPad 另含倒竖屏 = 30), 语义同鸿蒙的 0=UNSPECIFIED。
+ * 恢复/跟随系统/跟随传感器时的方向集合: iPhone 为竖屏 + 两横向 = 26 (默认仍排除倒竖屏),
+ * iPad 为 Info.plist 声明的全集 = 30, 语义同鸿蒙的 0=UNSPECIFIED。
+ *
+ * iPhone 的 Info.plist 也声明了倒竖屏, 只是默认策略刻意排除它; 仅当用户显式选择"反向竖屏"时
+ * 才下发 [UIInterfaceOrientationMaskPortraitUpsideDown], 这样该选项在 iPhone 上也能生效。
  *
  * 刻意不照搬 Android 退出视频全屏时锁竖屏 (SCREEN_ORIENTATION_PORTRAIT): iOS 只有一个窗口场景,
  * 锁竖屏会溢出到视频页之外的所有页面, 而本应用其余页面本就允许横屏。

@@ -54,6 +54,7 @@
 //
 
 import SwiftUI
+import UIKit
 import shared  // Kotlin Multiplatform shared framework (Kotlin 侧入口与 provider 注册)
 
 /// shared 侧外部请求约定 (Swift 侧入口共用一份字面量, 避免拼错):
@@ -253,6 +254,9 @@ class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        // 先装方向锁的 Kotlin → Swift 通道: 启动初始为全开放, 随后 Kotlin 在首帧按当前路由
+        // 下发阅读页/漫画页的方向策略 (AppDelegate.application(_:supportedInterfaceOrientationsFor:))。
+        LegadoOrientationLock.install()
         // commonMain 业务 provider 注册 (数据库/prefs/HTTP/JS 引擎等) + 缓存书籍后台续跑
         // 注册 (退后台收尾窗口 + BGProcessingTask 链式续约, 见 core iosMain
         // help/service/IosBackgroundTasks.kt), 进程级一次。对照 Android App.onCreate /
@@ -266,6 +270,15 @@ class AppDelegate: NSObject, UIApplicationDelegate {
         // MainViewController() 里那次同槽位重复赋值是保底, 无副作用。
         IosPlatformServicesKt.installIosNotificationDelegate()
         return true
+    }
+
+    /// 应用级方向锁: 系统在设备转动/请求旋转时读取此集合。Kotlin 的阅读页/漫画页/视频全屏
+    /// 策略经 NSNotificationCenter 更新 `LegadoOrientationLock.mask`; 未指定时恢复 Info.plist 允许的全集。
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        LegadoOrientationLock.mask
     }
 
     /// 关联 [LegadoSceneDelegate]: 只填 `delegateClass` (不填 sceneClass/storyboard),

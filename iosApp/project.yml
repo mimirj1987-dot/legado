@@ -79,6 +79,9 @@ targets:
         # 屏幕方向: 阅读类 App, 竖屏 + 横屏
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+          # 显式声明后, 应用内“反向竖屏”方向锁才能在 iPhone 上生效;
+          # 默认/跟随传感器策略仍在 Kotlin appSupportedOrientationMask 中排除它。
+          - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         UISupportedInterfaceOrientations~ipad:

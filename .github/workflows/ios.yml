@@ -246,17 +246,20 @@ jobs:
           export GIT_CONFIG_KEY_0="safe.directory"
           export GIT_CONFIG_VALUE_0="*"
           mkdir -p "$GRADLE_USER_HOME"
-          printf 'org.gradle.java.installations.paths=/opt/jdk17,/opt/jdk\norg.gradle.java.installations.auto-download=false\norg.gradle.java.installations.auto-detect=false\n' >> "$GRADLE_USER_HOME/gradle.properties"
+          printf 'org.gradle.java.installations.paths=/opt/jdk17,/opt/jdk\norg.gradle.java.installations.auto-download=false\norg.gradle.java.installations.auto-detect=false\norg.gradle.jvmargs=-XX:+UseG1GC -Xmx3g -Xms512m -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8\n' >> "$GRADLE_USER_HOME/gradle.properties"
 
           cd /work/workspace
           mkdir -p "$TMPDIR" ci-logs
 
           sw_vers
           uname -a
+          sysctl -n hw.memsize || true
           java -version
           xcodebuild -version
 
-          GRADLE_FLAGS=(--no-daemon --no-watch-fs --max-workers=2 --build-cache --stacktrace --warning-mode all --console=plain)
+          # 客体内存有限: Gradle daemon 与 Kotlin/Native 链接 JVM 各限 3g/4g,
+          # 避免仓库默认的 9g+9g 把 daemon 顶到 OOM (linkReleaseFramework 阶段曾被杀)。
+          GRADLE_FLAGS=(--no-daemon --no-watch-fs --max-workers=1 --build-cache --stacktrace --warning-mode all --console=plain -Pkotlin.native.jvmArgs=-Xmx4g)
 
           if [ "$STAGE" != "klib" ] && [ "$NATIVE_CACHE_HIT" != "true" ]; then
             bash scripts/build-ios-native.sh ios_arm64 2>&1 | tee ci-logs/10-build-ios-native.log

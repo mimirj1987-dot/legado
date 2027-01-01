@@ -104,34 +104,38 @@ jobs:
           mkdir -p "$GUEST_ROOT/opt"
           mv "$TMP_XG/unpack/xcodegen" "$GUEST_ROOT/opt/xcodegen"
 
-      # Gradle 在配置阶段也会配置 Android 目标，因此 iDroid 客体里同样需要 Android SDK。
-      # 宿主 ubuntu-24.04-arm runner 预装 Android SDK；把它的 platform/build-tools 数据
-      # 复制进客体，供 Gradle 配置期解析 compileSdk。iOS 构建不执行 Android 任务。
-      - name: Stage Android SDK into iDroid guest
+      # Gradle 在配置阶段也会配置 Android 目标，因此 iDroid 客体里需要 Android SDK 数据。
+      # ubuntu-24.04-arm 托管 runner 不带 Android SDK；这里从 Google 仓库直接下载
+      # platform-37.1 与 build-tools 37.0.0 解到客体，供 Gradle 解析 compileSdk。
+      # iOS 构建不执行 Android 任务，build-tools 的 Linux 可执行文件不需要在客体运行。
+      - name: Install Android SDK data into iDroid guest
         env:
           GUEST_ROOT: ${{ steps.xcode.outputs.root }}
         run: |
           set -euo pipefail
-          SDK_SRC="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-          if [ -z "$SDK_SRC" ] || [ ! -d "$SDK_SRC" ]; then
-            for cand in \
-              "/usr/local/lib/android/sdk" \
-              "$RUNNER_TOOL_CACHE/android-sdk" \
-              "$HOME/android-sdk"; do
-              if [ -d "$cand" ]; then SDK_SRC="$cand"; break; fi
-            done
-          fi
-          if [ -z "$SDK_SRC" ] || [ ! -d "$SDK_SRC" ]; then
-            echo "::error::No Android SDK found on the runner; Gradle cannot configure Android targets"
-            exit 1
-          fi
-          echo "Using host Android SDK: $SDK_SRC"
-          du -sh "$SDK_SRC" || true
-          ls "$SDK_SRC/platforms" || true
-          ls "$SDK_SRC/build-tools" || true
-          rm -rf "$GUEST_ROOT/opt/android-sdk"
-          cp -a "$SDK_SRC" "$GUEST_ROOT/opt/android-sdk"
-          du -sh "$GUEST_ROOT/opt/android-sdk" || true
+          SDK_DIR="$GUEST_ROOT/opt/android-sdk"
+          rm -rf "$SDK_DIR" /tmp/legado-android-sdk
+          mkdir -p "$SDK_DIR/platforms" "$SDK_DIR/build-tools" "$SDK_DIR/licenses" /tmp/legado-android-sdk/plat /tmp/legado-android-sdk/bt
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://dl.google.com/android/repository/platform-37.1_r01.zip" \
+            -o /tmp/legado-android-sdk/platform.zip
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://dl.google.com/android/repository/build-tools_r37_linux.zip" \
+            -o /tmp/legado-android-sdk/buildtools.zip
+          unzip -q /tmp/legado-android-sdk/platform.zip -d /tmp/legado-android-sdk/plat
+          unzip -q /tmp/legado-android-sdk/buildtools.zip -d /tmp/legado-android-sdk/bt
+          PLAT_DIR="$(dirname "$(find /tmp/legado-android-sdk/plat -name android.jar -print -quit)")"
+          BT_DIR="$(dirname "$(find /tmp/legado-android-sdk/bt -name source.properties -print -quit)")"
+          test -f "$PLAT_DIR/android.jar"
+          test -f "$BT_DIR/source.properties"
+          echo "platform dir: $PLAT_DIR"
+          echo "build-tools dir: $BT_DIR"
+          mv "$PLAT_DIR" "$SDK_DIR/platforms/android-37.1"
+          mv "$BT_DIR" "$SDK_DIR/build-tools/37.0.0"
+          printf '24333f8a63b6825ea9c5514f83c2829b004d1fee\n' \
+            > "$SDK_DIR/licenses/android-sdk-license"
+          du -sh "$SDK_DIR"
+          ls -la "$SDK_DIR/platforms/android-37.1/android.jar" "$SDK_DIR/build-tools/37.0.0/source.properties"
 
       # 缓存只取 rootfs 内的工具/依赖子目录, actions/cache 直接在 Linux 宿主读写这些宿主路径;
       # 不缓存整个 rootfs (约 22GB, 超 GitHub 10GB 缓存配额)。

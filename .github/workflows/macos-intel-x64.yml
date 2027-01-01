@@ -171,10 +171,9 @@ jobs:
           test "$bundled_version" = "$APP_VERSION"
           executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
           launcher="$app/Contents/MacOS/$executable"
-          runtime_java="$(find "$app" -type f -name java -print -quit)"
-          if test -z "$runtime_java"; then
-            runtime_java="$(find "$app" -name java -print -quit)"
-          fi
+          packaged_java="$(find "$app" -type f -name java -print -quit)"
+          smoke_java="$packaged_java"
+          jvm_library="$(find "$app" -type f -name 'libjvm.dylib' -print -quit)"
           quickjs="$(find "$app" -type f -name 'liblegado_quickjs.dylib' -print -quit)"
           sqlite_jar=""
           while IFS= read -r candidate; do
@@ -189,10 +188,18 @@ jobs:
             find "$app/Contents/MacOS" -maxdepth 1 -exec ls -ld {} + || true
             exit 1
           fi
-          if test -z "$runtime_java" || test ! -x "$runtime_java"; then
-            echo "::error::Packaged Java launcher is missing or not executable: ${runtime_java:-<not found>}"
-            find "$app/Contents/runtime" -maxdepth 6 \( -name java -o -name 'libjli*' \) -exec ls -ld {} + 2>/dev/null || true
+          if test -z "$jvm_library" || test ! -f "$jvm_library"; then
+            echo "::error::Packaged JVM library libjvm.dylib is missing"
+            find "$app" -type f -name '*.dylib' -print || true
             exit 1
+          fi
+          if test -z "$smoke_java" || test ! -x "$smoke_java"; then
+            smoke_java="$(command -v java || true)"
+            if test -z "$smoke_java" || test ! -x "$smoke_java"; then
+              echo "::error::No x86_64 Java runtime is available for the SQLite smoke test"
+              exit 1
+            fi
+            echo "Packaged app uses a native launcher without bin/java; using Intel JDK for SQLite smoke: $smoke_java"
           fi
           if test -z "$quickjs" || test ! -f "$quickjs"; then
             echo "::error::Packaged QuickJS library is missing"
@@ -204,12 +211,12 @@ jobs:
             find "$app" -type f -name '*sqlite*.jar' -print || true
             exit 1
           fi
-          ls -l "$launcher" "$runtime_java" "$quickjs" "$sqlite_jar"
+          ls -l "$launcher" "$jvm_library" "$quickjs" "$sqlite_jar" "$smoke_java"
           sqlite_native="$RUNNER_TEMP/sqliteJni-x64.dylib"
           unzip -p "$sqlite_jar" natives/osx_x64/libsqliteJni.dylib > "$sqlite_native"
           test -s "$sqlite_native"
 
-          for binary in "$launcher" "$runtime_java" "$quickjs" "$sqlite_native"; do
+          for binary in "$launcher" "$jvm_library" "$smoke_java" "$quickjs" "$sqlite_native"; do
             archs="$(lipo -archs "$binary")"
             echo "$archs  $binary"
             case " $archs " in
@@ -221,7 +228,7 @@ jobs:
             esac
           done
 
-          # Execute the packaged SQLite driver on the native x86_64 JRE. This
+          # Execute the packaged SQLite driver on the native x86_64 JVM. This
           # catches missing or incompatible native slices, not just bad lipo output.
           jar_list=""
           while IFS= read -r jar; do
@@ -277,7 +284,7 @@ jobs:
           }
           JAVA
           javac -encoding UTF-8 -cp "$jar_list" -d "$RUNNER_TEMP/sqlite-smoke-classes" "$RUNNER_TEMP/SqliteX64Smoke.java"
-          "$runtime_java" -cp "$RUNNER_TEMP/sqlite-smoke-classes:$jar_list" SqliteX64Smoke "$RUNNER_TEMP/legado-sqlite-smoke.db" | tee "$RUNNER_TEMP/sqlite-smoke.log"
+          "$smoke_java" -cp "$RUNNER_TEMP/sqlite-smoke-classes:$jar_list" SqliteX64Smoke "$RUNNER_TEMP/legado-sqlite-smoke.db" | tee "$RUNNER_TEMP/sqlite-smoke.log"
           grep -q '^SQLITE_X64_SMOKE_OK$' "$RUNNER_TEMP/sqlite-smoke.log"
 
           hdiutil detach "$mountpoint" >/dev/null

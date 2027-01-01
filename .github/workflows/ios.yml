@@ -87,6 +87,42 @@ jobs:
           mkdir -p "$GUEST_ROOT/opt"
           mv "$JDK_HOME" "$GUEST_ROOT/opt/jdk"
 
+      # build-logic 的 jvmToolchain(17) 需要真正的 JDK 17；客体里仅有 JDK 21 时
+      # Gradle 会在配置 :build-logic 时因找不到 languageVersion=17 的 Java 安装而失败。
+      - name: Install macOS arm64 JDK 17 into guest
+        env:
+          GUEST_ROOT: ${{ steps.xcode.outputs.root }}
+        run: |
+          set -euo pipefail
+          readarray -t META < <(python3 - <<'PY'
+          import json, urllib.request
+          base = "https://api.azul.com/metadata/v1/zulu/packages/"
+          query = (
+              "?java_version=17&os=macos&arch=arm&hw_bitness=64"
+              "&archive_type=tar.gz&java_package_type=jdk"
+              "&javafx_bundled=false&crac_supported=false"
+              "&latest=true&release_status=ga"
+          )
+          with urllib.request.urlopen(base + query, timeout=30) as resp:
+              pkgs = json.load(resp)
+          if not pkgs:
+              raise SystemExit("no Zulu JDK 17 macOS arm64 package found")
+          with urllib.request.urlopen(f"{base}{pkgs[0]['package_uuid']}", timeout=30) as resp:
+              pkg = json.load(resp)
+          print(pkg["download_url"])
+          print(pkg["sha256_hash"])
+          PY
+          )
+          TMP_JDK="$(mktemp -d)"
+          trap 'rm -rf "$TMP_JDK"' EXIT
+          curl -fsSL "${META[0]}" -o "$TMP_JDK/jdk17.tar.gz"
+          echo "${META[1]}  $TMP_JDK/jdk17.tar.gz" | sha256sum --check -
+          tar -xzf "$TMP_JDK/jdk17.tar.gz" -C "$TMP_JDK"
+          JDK17_HOME="$(find "$TMP_JDK" -type d -path '*/Contents/Home' -print -quit)"
+          test -n "$JDK17_HOME" && test -x "$JDK17_HOME/bin/java"
+          rm -rf "$GUEST_ROOT/opt/jdk17"
+          mv "$JDK17_HOME" "$GUEST_ROOT/opt/jdk17"
+
       # 客体内无 Homebrew, 直接预置官方预编译 xcodegen (保留 bin + share/xcodegen 相对目录供查找 SettingPresets)。
       - name: Install XcodeGen into guest
         if: inputs.stage == 'ipa'
@@ -209,6 +245,8 @@ jobs:
           export GIT_CONFIG_COUNT=1
           export GIT_CONFIG_KEY_0="safe.directory"
           export GIT_CONFIG_VALUE_0="*"
+          mkdir -p "$GRADLE_USER_HOME"
+          printf 'org.gradle.java.installations.paths=/opt/jdk17,/opt/jdk\norg.gradle.java.installations.auto-download=false\norg.gradle.java.installations.auto-detect=false\n' >> "$GRADLE_USER_HOME/gradle.properties"
 
           cd /work/workspace
           mkdir -p "$TMPDIR" ci-logs

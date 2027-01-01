@@ -108,6 +108,7 @@ import io.legado.app.ui.compose.theme.AppTheme
 import io.legado.app.ui.compose.theme.AppTheme.DesignTokens
 import io.legado.app.ui.compose.theme.LocalEInk
 import io.legado.app.utils.ColorUtils
+import io.legado.app.utils.ignoreError
 import kotlinx.coroutines.flow.distinctUntilChanged
 import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.all_source
@@ -481,8 +482,6 @@ fun SearchScreen(
                             books = resultBooks,
                             groups = searchGroups,
                             sourceOptions = sourceOptionsMap,
-                            searchSources = searchSources,
-                            getPluginFilterSession = viewModel::getPluginFilterSession,
                             isSourceGroupLayout = isSourceGroupLayout,
                             spanCount = spanCount,
                             styleIsVideo = styleIsVideo,
@@ -501,7 +500,10 @@ fun SearchScreen(
                     (!manualStopped && hasMore && viewModel.hasSearchCondition),
                 showStop = isSearching,
                 onClick = viewModel::onFabClick,
-                modifier = Modifier.align(Alignment.BottomEnd),
+                // 对照原版 fbStartStop.applyNavigationBarMargin(true): 按钮在导航栏上方
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(rememberNavigationBarPaddingValues()),
             )
         }
     }
@@ -533,7 +535,7 @@ private fun SearchField(
     }
     // receiptIntent 无 key 时请求焦点
     LaunchedEffect(focusEpoch) {
-        if (focusEpoch > 0) runCatching { focusRequester.requestFocus() }
+        if (focusEpoch > 0) ignoreError { focusRequester.requestFocus() }
     }
     AppSearchField(
         value = query,
@@ -836,8 +838,6 @@ private fun ColumnScope.ResultArea(
     books: List<SearchBook>,
     groups: List<SourceSearchGroup>,
     sourceOptions: Map<String, List<ExploreOptionUiState>>,
-    searchSources: List<BookSource>,
-    getPluginFilterSession: (String) -> PluginFilterSession?,
     isSourceGroupLayout: Boolean,
     spanCount: Int,
     styleIsVideo: Boolean,
@@ -853,8 +853,6 @@ private fun ColumnScope.ResultArea(
             navCallbacks,
             groups,
             sourceOptions,
-            searchSources,
-            getPluginFilterSession,
             styleIsVideo,
             pluginFiltersVersion,
             bookshelfVersion,
@@ -1021,20 +1019,12 @@ private fun ColumnScope.ResultArea(
 
 // ===== 结果区 (按源分类布局) =====
 
-/** 按源分类区块的渲染数据: 有结果用结果组, 无结果但可配置的源也要保留控制入口。 */
-private data class SourceSectionState(
-    val source: BookSource,
-    val books: List<SearchBook>,
-)
-
 @Composable
 private fun ColumnScope.SourceGroupResultArea(
     viewModel: SearchViewModel,
     navCallbacks: SearchNavCallbacks,
     groups: List<SourceSearchGroup>,
     sourceOptions: Map<String, List<ExploreOptionUiState>>,
-    searchSources: List<BookSource>,
-    getPluginFilterSession: (String) -> PluginFilterSession?,
     styleIsVideo: Boolean,
     pluginFiltersVersion: Int,
     bookshelfVersion: Int,
@@ -1050,25 +1040,13 @@ private fun ColumnScope.SourceGroupResultArea(
                 if (count > 0 && !forward) viewModel.scrollToBottom()
             }
     }
-    val sections = remember(groups, searchSources, sourceOptions, pluginFiltersVersion) {
-        val grouped = groups.map { SourceSectionState(it.source, it.books) }
-        val withGroup = groups.mapTo(HashSet()) { it.source.bookSourceUrl }
-        // 零结果源只在仍有可配置入口时保留区块; 无可配置能力的普通零结果源不铺空占位
-        val configurable = searchSources.filter { source ->
-            source.bookSourceUrl !in withGroup && (
-                sourceOptions[source.bookSourceUrl]?.isNotEmpty() == true ||
-                    getPluginFilterSession(source.bookSourceUrl)?.isEmpty == false
-                )
-        }
-        grouped + configurable.map { SourceSectionState(it, emptyList()) }
-    }
     LazyColumn(
         state = state,
         modifier = Modifier
             .fillMaxWidth()
             .weight(1f),
     ) {
-        items(sections, key = { it.source.bookSourceUrl }) { section ->
+        items(groups, key = { it.source.bookSourceUrl }) { section ->
             SourceSection(
                 viewModel,
                 navCallbacks,
@@ -1086,7 +1064,7 @@ private fun ColumnScope.SourceGroupResultArea(
 private fun SourceSection(
     viewModel: SearchViewModel,
     navCallbacks: SearchNavCallbacks,
-    section: SourceSectionState,
+    section: SourceSearchGroup,
     options: List<ExploreOptionUiState>,
     styleIsVideo: Boolean,
     pluginFiltersVersion: Int,

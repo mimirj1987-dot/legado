@@ -6,6 +6,7 @@ import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.HttpTTS
 import io.legado.app.help.casUpdate
 import io.legado.app.help.config.AppConfigProviders
+import io.legado.app.help.coroutine.mainDispatcher
 import io.legado.app.help.tts.HttpTtsPlayer
 import io.legado.app.help.tts.HttpTtsPlayerListener
 import io.legado.app.help.tts.ReadAloudQueue
@@ -17,6 +18,8 @@ import io.legado.app.help.tts.resolveHttpTtsChannel
 import io.legado.app.model.ActiveReadAloudHostPorts
 import io.legado.app.model.ActiveReadBookRegistry
 import kotlinx.atomicfu.atomic
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,6 +27,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlin.concurrent.Volatile
 
@@ -63,6 +67,8 @@ class ReadAloudControllerShared(
 
     /** 朗读队列 (段级状态机), Android Service 与其它平台共用同一实例。 */
     val playbackQueue = ReadAloudQueue()
+
+    private val callbackScope = CoroutineScope(SupervisorJob() + mainDispatcher)
 
     /**
      * 系统 TTS 一路的注册会话: 引擎实例、订阅令牌、utteranceId 前缀同生同灭。
@@ -269,7 +275,7 @@ class ReadAloudControllerShared(
             // 一次取整轮: utteranceId 与令牌同源, 否则上一段的迟到回调会推进新一轮队列
             val round = playbackRound.value
             if (utteranceId == round.expectedUtteranceId) {
-                onParagraphDone(round.token)
+                callbackScope.launch { onParagraphDone(round.token) }
             }
         }
 
@@ -303,7 +309,9 @@ class ReadAloudControllerShared(
             }
         }
 
-        override fun onEndOfMedia() = onParagraphDone(token)
+        override fun onEndOfMedia() {
+            callbackScope.launch { onParagraphDone(token) }
+        }
 
         override fun onError(message: String) {
             if (token != playbackRound.value.token) return
@@ -341,7 +349,8 @@ class ReadAloudControllerShared(
         }
 
         // 必须先按旧路由停播/注销，再读取配置解析新路由；否则切换系统/HttpTTS 会停错实例。
-        _state.value = ReadAloudState.STOPPED
+        // 内部重启不提前发布 WAITING/STOPPED: WAITING 只在确认目标正文未就绪后发布，
+        // STOPPED 只在用户停止时发布；旧回调由 stopInternal 的轮次作废隔离。
         stopInternal(clearState = false)
         val http = if (playbackPort == null) resolveHttpTtsRoute() else null
         publishHttpTtsRoute(http)
@@ -914,9 +923,8 @@ class ReadAloudControllerShared(
             releaseHttpTtsPlayer(http)
         } else if (playbackPort == null) {
             // 取走整条路由再停/注销: 引擎实例与令牌同源, 不会拿错实例; 停止必须用取走的那份实例,
-            // 只注销不动引擎会让当前段念完才停
-            val preservePausedSystemRoute = !clearState && _state.value == ReadAloudState.PAUSED
-            val route = if (preservePausedSystemRoute) null else takeSystemRoute()
+            // 只注销不动引擎会让当前段念完才停。暂停态重启也走此路, 先停旧路由再建新路由。
+            val route = takeSystemRoute()
             stopEngine(route)
             route?.engine?.unregisterProgressListener(route.token)
         } else {

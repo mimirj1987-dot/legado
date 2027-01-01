@@ -3,6 +3,7 @@ package io.legado.app.service
 import android.app.PendingIntent
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import androidx.lifecycle.lifecycleScope
 import io.legado.app.constant.AppConst
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.AppPattern
@@ -18,6 +19,9 @@ import io.legado.app.utils.LogUtils
 import io.legado.app.utils.fromJsonObject
 import io.legado.app.utils.servicePendingIntent
 import io.legado.app.utils.toastOnUi
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * 本地朗读
@@ -37,10 +41,12 @@ class TTSReadAloudService : BaseReadAloudService() {
 
     override fun onCreate() {
         super.onCreate()
-        runCatching {
+        try {
             initEngine()
-        }.onFailure {
-            AppLog.put("${androidAppString("tts_init_failed")}\n$it", it, true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.put("${androidAppString("tts_init_failed")}\n$e", e, true)
         }
     }
 
@@ -203,7 +209,9 @@ class TTSReadAloudService : BaseReadAloudService() {
          * 跳过全标点段落,推进到下一段;若已到末尾则切下一章。
          */
         private fun nextParagraph(token: Long) {
-            readAloudController.paragraphCompleted(token)
+            lifecycleScope.launch(Dispatchers.Main) {
+                readAloudController.paragraphCompleted(token)
+            }
         }
     }
 

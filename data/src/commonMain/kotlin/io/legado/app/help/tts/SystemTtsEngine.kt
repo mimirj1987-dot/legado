@@ -4,6 +4,18 @@ import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 
 /**
+ * 系统 TTS 引擎可枚举到的一个已安装语音。
+ *
+ * [id] 是平台语音标识（iOS 为 AVSpeechSynthesisVoice.identifier），UI 选中后按原样持久化到
+ * `PreferKey.ttsVoice`，朗读时由引擎解析为具体语音；[name]/[language] 只用于展示。
+ */
+data class SystemTtsVoice(
+    val id: String,
+    val name: String,
+    val language: String,
+)
+
+/**
  * 系统 TTS 引擎抽象接口（KMP 版）。
  *
  * 各平台只负责单段播放与平台事件适配；业务通过订阅 token 独立持有监听器，不能互相覆盖。
@@ -23,6 +35,20 @@ interface SystemTtsEngine {
     val supportsPause: Boolean get() = false
 
     var speechRate: Float
+
+    /**
+     * 是否支持在 App 内手动指定具体语音。
+     *
+     * 为 true 时朗读设置会展示语音入口，并用 [availableVoices] 枚举结果填充选择列表。
+     */
+    val supportsVoiceSelection: Boolean get() = false
+
+    /**
+     * 枚举设备上已安装的全部语音；不支持的平台返回空列表。
+     *
+     * 实现不应缓存成一次性结果：用户可能在系统设置中安装/删除语音包后再次打开选择框。
+     */
+    fun availableVoices(): List<SystemTtsVoice> = emptyList()
 
     /** 注册独立进度订阅；token 必须支持任意注销顺序。 */
     fun registerProgressListener(

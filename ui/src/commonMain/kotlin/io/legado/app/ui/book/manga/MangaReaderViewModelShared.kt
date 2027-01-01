@@ -2,22 +2,18 @@ package io.legado.app.ui.book.manga
 
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.EventBus
-import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.BookProgress
 import io.legado.app.data.entities.BookSource
 import io.legado.app.help.AppWebDavShared
-import io.legado.app.help.book.BookChapterLoader
 import io.legado.app.help.book.BookStorageProviders
 import io.legado.app.help.book.TocActiveProgress
 import io.legado.app.help.book.isLocal
 import io.legado.app.help.book.isNotShelf
-import io.legado.app.help.book.isSameNameAuthor
 import io.legado.app.help.book.readSimulating
 import io.legado.app.help.book.simulatedTotalChapterNum
 import io.legado.app.help.config.AppConfigProviders
-import io.legado.app.help.coroutine.Coroutine
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.coroutine.mainDispatcher
 import io.legado.app.model.ReadTimeRecorder
@@ -25,15 +21,15 @@ import io.legado.app.model.chapter.ChapterLoadState
 import io.legado.app.model.chapter.ChapterLoadingGuard
 import io.legado.app.model.chapter.ChapterPreDownloader
 import io.legado.app.model.chapter.ChapterProgressSnapshot
-import io.legado.app.model.chapter.ChapterProgressWriteGate
 import io.legado.app.model.chapter.ChapterProgressStore
-import io.legado.app.model.chapter.ChapterPositionAt
-import io.legado.app.model.chapter.SelectionCommitResult
-import io.legado.app.model.chapter.ChapterTocUpdater
 import io.legado.app.model.chapter.ChapterWindowSlot
 import io.legado.app.model.chapter.chapterWindowIndices
 import io.legado.app.model.chapter.chapterWindowSlotOf
 import io.legado.app.model.chapter.resolveChapter as resolveChapterShared
+import io.legado.app.model.session.BookSession
+import io.legado.app.model.session.BookSessionState
+import io.legado.app.model.session.BookSessionStore
+import io.legado.app.model.session.sessionCopy
 import io.legado.app.model.webBook.WebBook
 import io.legado.app.ui.book.manga.config.MangaColorFilterConfig
 import io.legado.app.ui.book.manga.config.MangaFooterConfig
@@ -43,21 +39,24 @@ import io.legado.app.ui.book.manga.entities.MangaContent
 import io.legado.app.ui.book.manga.entities.MangaPage
 import io.legado.app.ui.book.manga.entities.ReaderLoading
 import io.legado.app.ui.book.read.ReadBookEvents
+import io.legado.app.ui.book.changesource.onBookSourceChangeCommitted
 import io.legado.app.ui.root.BookContentKey
 import io.legado.app.ui.root.BookRef
+import io.legado.app.ui.root.ChapterSelection
 import io.legado.app.ui.root.asBook
 import io.legado.app.ui.root.screenModelScope
 import io.legado.app.utils.mapIndexed
 import io.legado.app.utils.postEvent
 import kotlin.concurrent.Volatile
+import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -68,6 +67,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 /**
@@ -91,8 +91,8 @@ interface MangaImageExtractor {
 /**
  * 滚动跨章切章请求的 owner 快照: 登记时刻的批次身份 (书址/源址/装载代际) 与活动章。
  *
- * 中心页回调等锁期间 [setProgress]/[openChapter]/[onSourceChanged] 可能已改活动状态,
- * 进锁后与实时状态核对, 任一不符整单拒绝, 旧请求不得把目标页应用到新活动章。
+ * 中心页回调与 [setProgress]/[openChapter]/[changeSource] 都在主线程串行执行,
+ * 进入时与实时状态核对, 任一不符整单拒绝, 旧请求不得把目标页应用到新活动章。
  */
 data class ChapterMoveOwner(
     val bookUrl: String,
@@ -163,7 +163,7 @@ data class MangaReaderConfig(
  * 不下沉部分 (留 app 端薄壳):
  * - initData(intent: Intent) 的 Intent 解包 (Android 特有)
  * - syncBookProgress (非 plus 路径, 云端新进度自动应用) / autoChangeSource (BaseReadViewModel 基类)
- * - onSourceChanged/applyProgress 回调 (BaseReadViewModel 模板方法)
+ * - changeSource/applyProgress 回调 (BaseReadViewModel 模板方法)
  *
  * @param scope 协程作用域, actual 平台注入 (Android=viewModelScope / 桌面=应用主作用域)
  * @param imageExtractor 漫画图片提取器 (actual 平台注入, 封装 BookHelp.flowImages)
@@ -175,6 +175,43 @@ class MangaReaderViewModelShared(
     private val imageExtractor: MangaImageExtractor,
     var config: MangaReaderConfig = MangaReaderConfig.DEFAULT,
 ) {
+    /** Session 归属: 本引擎实例 (普通类, 不随书籍实体变化)。 */
+    private val sessionOwner = this
+
+    /** 本次绑定的书籍会话; null = 未绑定/已释放。 */
+    private var session: BookSession? = null
+
+    /** Session 状态订阅; 只对当前已接纳的书籍生效。 */
+    private var sessionStateJob: Job? = null
+    @Volatile
+    private var sessionListenerOwner: BookSession? = null
+
+    /** 路由已接纳的内容键与引擎已完成初始装载的内容键。 */
+    private var acceptedKey: BookContentKey? = null
+    private var engineKey: BookContentKey? = null
+    private var acceptedRef: BookRef? = null
+
+    /** 首次/加载中的目录选章按章址排队, 普通序号定位按最新一次覆盖。 */
+    private var pendingTocSelection: ChapterSelection? = null
+    private var pendingLocateIndex: Int? = null
+    private var pendingLocatePos = 0
+
+    /** 初始化请求处理中; 只用于避免同书选择重复发起初始化。 */
+    @Volatile
+    private var initializing = false
+
+    /** 路由冷恢复种子: 当前已接纳书籍的快照 (复制后才交出)。 */
+    private val _acceptedBookRef = MutableStateFlow<BookRef?>(null)
+    val acceptedBookRef: StateFlow<BookRef?> = _acceptedBookRef.asStateFlow()
+    val hasAcceptedRouteContent: Boolean get() = acceptedKey != null
+
+    /** 统一的一次性定位请求出口 (由 ScreenModel 注入)。 */
+    var onPositionRequested: ((chapterIndex: Int, page: Int) -> Unit)? = null
+
+    /** 最近一次 Session 目录/书籍实例 (引用变化才接纳; 内容相同不重拷目录)。 */
+    private var lastSessionChapters: List<BookChapter>? = null
+    private var lastSessionBook: Book? = null
+
     // region 状态流: 外部只读 StateFlow, 适配 Compose 重组
     private val _book = MutableStateFlow<Book?>(null)
     val book: StateFlow<Book?> = _book.asStateFlow()
@@ -244,10 +281,9 @@ class MangaReaderViewModelShared(
     /**
      * 章节总数上界 = 内存目录长度 ([_chapterList], 唯一真源)。
      *
-     * 派生而非 var 快照: 旧代码只在 initMangaData 赋值一次, 之后 fetchChapterList / upToc /
-     * onSourceChanged / [resolveChapter] 把目录补全都不会回写, 上界与真实目录长期脱节 ——
-     * openChapter 的 `index < chapterSize`、上一章/下一章的 simulatedChapterSize 判据全都按
-     * 旧值静默拒绝 (目录里看得见的章节点不开)。
+     * 派生而非 var 快照: 目录补全、换源与 [resolveChapter] 的库兜底都直接改内存目录;
+     * 独立计数不回写时上界会与真实目录脱节, openChapter 的 `index < chapterSize`、
+     * 上一章/下一章的 simulatedChapterSize 判据会按旧值静默拒绝。
      *
      * 内存目录若偏短/未就绪, 由 [resolveChapter] 的库兜底顺带整表重载来自愈, 不在这里掺
      * 第二个真源 (原版靠 `?: getChapterCount(bookUrl)` 兜底, 是因为 LiveData 的 postValue
@@ -259,6 +295,10 @@ class MangaReaderViewModelShared(
     private val simulatedChapterSize: Int
         get() = _book.value?.takeIf { it.readSimulating() }?.simulatedTotalChapterNum()
             ?: chapterSize
+    /** 已触发过云进度拉取的 bookUrl：每本书打开只拉一次 (原版 initManga 仅入口同步一次)。 */
+    private var cloudSyncedBookUrl: String? = null
+    /** 当前章节图片数 (对照 app 端 curMangaChapter.imageCount), 供 ScreenModel 信息条/书签使用 */
+    val currentImageCount: Int get() = curMangaChapter?.imageCount ?: 0
     var chapterChanged = false
         private set
     private var prevMangaChapter: MangaChapter? = null
@@ -270,52 +310,44 @@ class MangaReaderViewModelShared(
     private var downloadScope: CoroutineScope = newDownloadScope()
 
     private fun newContentScope(): CoroutineScope =
-        screenModelScope("漫画内容", parent = scope.coroutineContext[Job])
+        screenModelScope("漫画内容", mainDispatcher, parent = scope.coroutineContext[Job])
 
     private fun newDownloadScope(): CoroutineScope =
         screenModelScope("漫画预下载", IoDispatcher, parent = contentScope.coroutineContext[Job])
 
     /**
-     * 作废当前书的任务子树 (装载/预下载/目录更新), 重建下一本书的工具实例并返回退休 Job。
+     * 作废当前书的任务子树 (装载/预下载), 重建下一本书的工具实例并返回退休 Job。
      *
-     * 先在 owner 门禁内解除当前章归属, 再替换任务子树; 目录回调也持同一门禁发布内存态,
-     * 旧回调不可能在"已过核验、尚未替换"之间再启动旧树任务。取消在替换段外执行。
+     * 在主线程解除当前章归属并替换任务子树; 旧子树在返回后取消。
+     * Session 状态订阅不在这里取消: 换书/换源由各自的绑定或观察链单独接续。
      */
-    private suspend fun retireBookContentTasks(retireTocSelection: Boolean = false): Job? {
-        progressWriteGate.withStateBlocking {
-            if (retireTocSelection) tocRequestGeneration = null
-            activeChapterUrl = null
-        }
-        val retired = withContext(mainDispatcher) {
-            val old = contentScope.coroutineContext[Job]
-            contentScope = newContentScope()
-            downloadScope = newDownloadScope()
-            loadGuard = ChapterLoadingGuard(contentScope)
-            preDownloader = newPreDownloader()
-            tocUpdater = newTocUpdater()
-            old
-        }
-        retired?.cancel()
-        return retired
+    private fun retireBookContentTasks(): Job? {
+        activeChapterUrl = null
+        targetChapterUrl = null
+        val old = contentScope.coroutineContext[Job]
+        contentScope = newContentScope()
+        downloadScope = newDownloadScope()
+        loadGuard = ChapterLoadingGuard(contentScope)
+        preDownloader = newPreDownloader()
+        old?.cancel()
+        return old
     }
 
     private fun resetContentForSwitch(requestedBook: Book) {
-        progressWriteGate.withStateBlocking {
         _book.value = requestedBook
         _bookSource.value = null
         _chapterList.value = emptyList()
+        lastSessionChapters = null
         _durChapterIndex.value = requestedBook.durChapterIndex
         _durChapterPos.value = 0
         _durChapter.value = null
         _loadState.value = ChapterLoadState.Loading
         // 旧内容不再是已生效内容
         publishedContentKey = null
-        staleProgressChapterUrl = null
-        staleProgressGeneration = -1
         activeChapterUrl = null
-        clearMangaChapterLocked()
+        val cleanup = clearMangaChapterState()
         upContent()
-        }
+        cleanup()
     }
     // endregion
 
@@ -323,35 +355,49 @@ class MangaReaderViewModelShared(
     private var loadGuard = ChapterLoadingGuard(contentScope)
 
     private fun newPreDownloader(): ChapterPreDownloader {
-        // 守卫与预下载器同批创建: 释放口径必须回到构造时的实例 (换书/换源会整批换掉)
+        // 守卫、触发作用域与下载作用域同批冻结: 旧预下载器迟到调用不得落进新子树
         val guard = loadGuard
+        val triggerScope = contentScope
+        val taskScope = downloadScope
         lateinit var preDownloader: ChapterPreDownloader
         preDownloader = ChapterPreDownloader(
-            scope = contentScope,
-            downloadScope = downloadScope,
-            guard = guard,
+            scope = triggerScope,
+            downloadScope = taskScope,
             preDownloadNum = { AppConfigProviders.get().preDownloadNum },
             chapterSize = { chapterSize },
             durChapterIndex = { _durChapterIndex.value },
             isLocalBook = { _book.value?.isLocal == true },
-            upToc = { force -> upToc(force) },
+            upToc = { force -> triggerScope.launch { upToc(force) } },
             resolveChapter = { index ->
-                _book.value?.let { resolveChapter(it, index) }
+                val (book, chapters) = withContext(mainDispatcher) {
+                    _book.value to _chapterList.value
+                }
+                book?.let {
+                    withContext(IoDispatcher) { resolveChapterShared(it, index, chapters) }
+                }
             },
             hasContent = { chapter ->
-                _book.value?.let { BookStorageProviders.get().hasContent(it, chapter) } == true
+                val book = withContext(mainDispatcher) { _book.value }
+                book != null && withContext(IoDispatcher) {
+                    BookStorageProviders.get().hasContent(book, chapter)
+                }
             },
-            download = { chapter, semaphore, lease ->
-                // 预下载发起时刻即冻结身份: 书名址/书源/代际/守卫/预下载器一起交给本次任务
-                val book = _book.value
-                if (book == null || lease == null) {
-                    lease?.release()
-                } else {
-                    download(
-                        downloadScope, chapter, semaphore, book = book,
-                        source = _bookSource.value, generation = _generation.value,
-                        lease = lease, preDownloader = preDownloader,
-                    )
+            download = { chapter, semaphore ->
+                // 预下载发起时刻在主线程冻结身份: 书名址/书源/代际/守卫/预下载器一起交给本次任务
+                val (book, source, generation) = withContext(mainDispatcher) {
+                    Triple(_book.value, _bookSource.value, _generation.value)
+                }
+                if (book != null && guard.tryAdd(chapter.index)) {
+                    try {
+                        download(
+                            chapter, semaphore, book = book,
+                            source = source, generation = generation,
+                            preDownloader = preDownloader,
+                        )
+                    } finally {
+                        // 下载与接纳都在本任务内完成后再还标记, 晚到的旧任务不会清掉新标记
+                        guard.releaseNow(chapter.index)
+                    }
                 }
             },
         )
@@ -360,364 +406,633 @@ class MangaReaderViewModelShared(
 
     private var preDownloader = newPreDownloader()
 
-    /** 目录自动更新 (与文字模式共用实现)。 */
-    private fun newTocUpdater(): ChapterTocUpdater {
-        // 回调只认当前这个目录更新器与它创建时的代次: 换书/换源撤销发布资格后, 旧源的
-        // 成功/失败结果都写不进新源目录或错误页
-        val requestSeq = tocRequestSeq.value
-        lateinit var updater: ChapterTocUpdater
-        updater = ChapterTocUpdater(
-            scope = contentScope,
-            onUpdated = { book, chapters ->
-                // 核权与状态写入在同一 owner 门禁内完成 (调用方已持 gate); 不再切 Main,
-                // 否则 Main 上的阻塞快照等待 gate 会与这里等待 Main 形成死锁。
-                if (tocUpdater === updater && tocRequestSeq.value == requestSeq) {
-                    val currentUrl = activeChapterUrl
-                    if (currentUrl != null) {
-                        if (staleProgressChapterUrl != null) {
-                            // 已 detach: 目录只换列表, URL 重现也不能自动复活
-                            if (chapters.none { it.url == currentUrl }) {
-                                // 已是 detach: 保留首次 detach 的装载代际, 用户显式重选
-                                // 换代后的新正文不能被这里改写成当前代而误拒。
-                                staleProgressChapterUrl = currentUrl
-                            }
-                        } else {
-                            val mapped = chapters.indexOfFirst { it.url == currentUrl }
-                            if (mapped >= 0) {
-                                _durChapterIndex.value = mapped
-                                _durChapter.value = chapters[mapped]
-                            } else {
-                                // 新目录删了当前章: 会话保持当前页, 关闭前不再回写旧进度
-                                staleProgressChapterUrl = currentUrl
-                                staleProgressGeneration = _generation.value
-                            }
-                        }
-                    }
-                    _chapterList.value = chapters
-                    val shouldLoad = onChapterListUpdatedLocked(book, false)
-                    if (shouldLoad) {
-                        scope.launch(mainDispatcher) { loadContent(_durChapterIndex.value + 1) }
-                    }
-                }
-            },
-            onError = {
-                // 非挂起回调: 用父 scope 派到 Main 再核权提交 (不挂在即将取消的旧 contentScope 上)
-                scope.launch(mainDispatcher) {
-                    if (tocUpdater === updater && tocRequestSeq.value == requestSeq) {
-                        _loadState.value = ChapterLoadState.Error("目录加载失败")
-                    }
-                }
-            },
-        )
-        return updater
-    }
-
-    /**
-     * 目录请求代次: [revokeTocPublish] 递增, 每个目录更新器捕获创建时的代次。
-     *
-     * 单一原子值, 任意线程可读可增; 旧更新器的回调在提交前核对代次, 不匹配即整条丢弃。
-     * 声明在 [tocUpdater] 之前: 后者初始化时会经 [newTocUpdater] 读取本值。
-     */
-    private val tocRequestSeq = atomic(0)
-
-    private var tocUpdater = newTocUpdater()
-
-    /**
-     * 入口同步撤销当前目录更新器的发布资格 (可在任意线程调用, 不挂起)。
-     *
-     * 换源在调用返回时就已撤权, 之后旧源的目录成功/失败回调无论何时排到 Main 都写不进状态;
-     * 退休段随后重建的更新器捕获新代次。已发布正文与加载态都不动。
-     */
-    fun revokeTocPublish() {
-        tocRequestSeq.incrementAndGet()
-    }
-
     /** 退出时落库/上传专用作用域: UI scope 取消不打断 (对照 ReadBookViewModelShared.progressSyncScope) */
     private val progressSyncScope = screenModelScope("漫画进度同步", IoDispatcher)
 
-    /** 一次固定的初始化请求 (最新一个由 [initRequests] 的 collectLatest 独占处理)。 */
+    /** 一次固定的初始化请求 (不同内容键会替换前一个; 同书选择只排入待施加槽)。 */
     private class InitRequest(
         val book: BookRef,
-        val overrideIndex: Int,
-        val overridePos: Int,
         val key: BookContentKey,
-        /** 详情目录选章进度提交: 旧内容退休与旧快照落库后、装载前提交所选章位。 */
-        val tocCommit: Boolean,
-        /** 该载荷对应的目录选章请求代次 (链内核权用; 重试载荷为 null 不核权) */
-        val tocGeneration: Long?,
-        val success: () -> Unit,
     )
 
-    /** 最新固定的初始化请求; 新请求取消并等旧处理真正结束。 */
     private val initRequests = MutableStateFlow<InitRequest?>(null)
 
     init {
-        scope.launch {
+        scope.launch(mainDispatcher) {
             initRequests.collectLatest { request ->
-                // 空初值 = 尚无请求; 有请求才进入装载链
                 if (request == null) return@collectLatest
                 runInitRequest(request)
             }
         }
     }
 
-    /** 已触发过云进度拉取的 bookUrl：每本书打开只拉一次 (原版 initManga 仅入口同步一次)。 */
-    private var cloudSyncedBookUrl: String? = null
-    val hasNextChapter: Boolean get() = _durChapterIndex.value < simulatedChapterSize - 1
-    // endregion
-
-    /** 当前章节图片数 (对照 app 端 curMangaChapter.imageCount), 供 ScreenModel 信息条/书签使用 */
-    val currentImageCount: Int get() = curMangaChapter?.imageCount ?: 0
-
     /**
-     * 初始化数据 (对应 app 端 ReadMangaViewModel.initData)。
+     * 路由内容接纳 (MangaReaderRoute 唯一入口)。
      *
-     * app 端从 Intent 解包 chapterChanged/chapterIndex/chapterPos, shared 版本改为
-     * 参数注入 (actual 平台薄壳解包 Intent 后调用本方法)。book 取自路由引用 [book],
-     * 在架且来自搜索/发现列表时由装载入口并回库里那本。chapterChanged 由目录选章提交结果推导。
-     *
-     * @param book 路由持有的书籍引用 (来源信息保留在 [BookRef] 里, 供装载入口做来源对账)
-     * @param overrideIndex 覆盖章节索引, -1 表示不覆盖 (对应 intent.getIntExtra("chapterIndex", -1))
-     * @param overridePos 覆盖章节位置 (对应 intent.getIntExtra("chapterPos", 0))
-     * @param requestKey 路由冻结的内容身份 (决定换内容判定与交接归属)
-     * @param success 成功回调 (对应 app 端 onSuccess)
+     * 换内容: 冻结目标键与最新一次目录选章/序号定位, 提交初始化; 同书目录选章:
+     * 已初始化则按章址提交并重开, 未就绪则排入待施加槽由当前初始化消费; 同书普通
+     * 定位按既有语义施加。定位只认 Session 的章址/目录, 不以路由旧序号改投。
      */
-    fun initData(
+    fun acceptRouteContent(
         book: BookRef,
-        overrideIndex: Int = -1,
-        overridePos: Int = 0,
-        requestKey: BookContentKey? = null,
-        tocCommit: Boolean = false,
-        tocGeneration: Long? = null,
-        success: () -> Unit = {},
+        key: BookContentKey,
+        chapterIndex: Int?,
+        chapterPos: Int?,
+        tocSelection: ChapterSelection?,
     ) {
-        val incoming = book.asBook()
-        // 只提交一个固定请求: 新请求取消并等旧处理真正结束 (装载/交接/接纳全在执行链内)
-        initRequests.value = InitRequest(
-            book = book,
-            overrideIndex = overrideIndex,
-            overridePos = overridePos,
-            key = requestKey ?: BookContentKey(incoming.bookUrl, incoming.origin),
-            tocCommit = tocCommit,
-            tocGeneration = tocGeneration,
-            success = success,
-        )
+        val selection = tocSelection?.takeIf { it.bookKey == key }
+        val locateIndex = chapterIndex?.takeIf { it >= 0 }
+        if (acceptedKey != key) {
+            acceptedKey = key
+            acceptedRef = book
+            pendingTocSelection = selection
+            pendingLocateIndex = if (selection == null) locateIndex else null
+            pendingLocatePos = if (selection == null) chapterPos ?: 0 else 0
+            initRequests.value = InitRequest(book, key)
+            return
+        }
+        if (selection != null) {
+            submitTocSelection(selection)
+            return
+        }
+        if (locateIndex != null) submitLocate(locateIndex, chapterPos ?: 0)
+    }
+
+    /** 页内目录/书签选章 (只冻结点击时的章址与位置)。 */
+    fun selectTocChapter(chapterUrl: String, position: Int) {
+        val key = acceptedKey ?: return
+        submitTocSelection(ChapterSelection(key, chapterUrl, position))
+    }
+
+    private fun submitTocSelection(selection: ChapterSelection) {
+        val key = acceptedKey ?: return
+        if (selection.bookKey != key) return
+        if (engineKey == key && session != null && _chapterList.value.isNotEmpty()) {
+            scope.launch(mainDispatcher) {
+                runCatching { processTocSelection(selection) }
+                    .onFailure {
+                        if (it is CancellationException) throw it
+                        reportTocCommitError(it)
+                    }
+            }
+        } else {
+            pendingTocSelection = selection
+            pendingLocateIndex = null
+            pendingLocatePos = 0
+            ensureInitInFlight()
+        }
+    }
+
+    private fun ensureInitInFlight() {
+        if (initializing) return
+        val key = acceptedKey ?: return
+        val ref = acceptedRef ?: return
+        if (engineKey != key || _chapterList.value.isEmpty()) {
+            initRequests.value = InitRequest(ref, key)
+        }
+    }
+
+    private fun submitLocate(index: Int, pos: Int) {
+        val key = acceptedKey ?: return
+        if (engineKey == key && _chapterList.value.isNotEmpty()) {
+            scope.launch(mainDispatcher) { applyIndexLocate(index, pos) }
+        } else {
+            pendingLocateIndex = index
+            pendingLocatePos = pos
+            pendingTocSelection = null
+            ensureInitInFlight()
+        }
+    }
+
+    /** 错误页重试: 目录/正文未就绪则重做本目标初始化, 否则按真实目标章址补载。 */
+    fun retry() {
+        val key = acceptedKey ?: return
+        val ref = acceptedRef ?: return
+        if (engineKey != key || _chapterList.value.isEmpty()) {
+            initRequests.value = InitRequest(ref, key)
+        } else {
+            val index = targetLoadIndex() ?: return
+            onPositionRequested?.invoke(index, abs(_durChapterPos.value))
+            loadOrUpContent(index)
+        }
     }
 
     private suspend fun runInitRequest(request: InitRequest) {
-        val incoming = request.book.asBook()
-        val isSearchBook = request.book is BookRef.Search
-        val requestContentKey = request.key
-        // 归属取自旧『已生效身份』, 不从当前 Book 字段反推
-        val previousIdentity = publishedContentKey
-        val isContentSwitch = previousIdentity != requestContentKey
-        val handoffSnapshot = if (isContentSwitch && previousIdentity != null) {
-            progressWriteGate.snapshotBlocking(bypassSelection = true) { ticket ->
-                // 只拍旧已生效身份对应的书, 不从当前字段反推
-                val previous = _book.value?.takeIf { it.bookUrl == previousIdentity.bookUrl }
-                val handoffChapter = curMangaChapter
-                if (staleProgressChapterUrl != null || previous == null || handoffChapter == null) {
-                    null
-                } else {
-                    val index = _durChapterIndex.value
-                    activeChapterUrl?.let { chapterUrl ->
-                        val chapter = _chapterList.value.firstOrNull { it.url == chapterUrl }
-                        if (chapter == null || chapter.index != index) {
-                            null
-                        } else ChapterProgressSnapshot(
-                            book = previous,
-                            durChapterIndex = index,
-                            // 末图停留时位置取负编码"停在章末"; 章按已接纳地址取
-                            durChapterPos = chapterPosFor(index),
-                            chapter = chapter,
-                            chapterUrl = chapterUrl,
-                            stillCurrent = { staleProgressChapterUrl == null },
-                            writeTicket = ticket,
-                        )
-                    }
-                }
-            }
-        } else {
-            null
-        }
-        // 1) 旧书内容子树整体取消, 并等它真正结束 (在途普通保存在此退休)
-        retireBookContentTasks()?.join()
-        // 2) 最后一次进度快照落库: 很小的不可取消段, 内部切 IO; 网络不进本段
-        if (handoffSnapshot != null && staleProgressChapterUrl == null) {
-            withContext(NonCancellable) {
-                withContext(IoDispatcher) { ChapterProgressStore.save(handoffSnapshot) }
-            }
-            uploadHandoffProgress(handoffSnapshot)
-        }
-        // 目录选章进度提交: 旧内容退休与旧快照落库完成后、新内容装载前——owner 门禁
-        // 临界段 (退休旧采样+await 两列 PATCH, 失败同门禁内恢复旧采样), 发布既有错误并
-        // 终止本请求, 不调 success —— 选择留在请求载荷待重试
-        // 云同步跳过判据: 取“点击前真实旧章”。新页无共享运行态, 同书类型互斥且同类页
-        // 复用, 此时库进度即真实旧进度; 复用页取共享当前章 (比库更实时); 换书一律视为异章。
-        // 退出时落库为异步一次本地写, 正常操作间隔远大于该窗口。
-        // 仅在目录选章请求上取旧章 (普通新页/恢复无需该判据, 不查库)。
-        var tocChapterChanged = false
-        if (request.tocCommit) {
-            val previousDurIndex = when {
-                previousIdentity == null -> withContext(IoDispatcher) {
-                    AppDbProviders.get().bookDao.getBook(incoming.bookUrl)?.durChapterIndex
-                }
-                previousIdentity.bookUrl == requestContentKey.bookUrl -> _durChapterIndex.value
-                else -> null
-            }
-            tocChapterChanged = previousDurIndex == null || request.overrideIndex != previousDurIndex
-        }
-        if (request.tocCommit) {
-            when (val committed = commitTocSelection(
-                incoming.bookUrl,
-                request.overrideIndex,
-                request.overridePos,
-                request.tocGeneration,
-                if (request.tocGeneration != null) request.key else null,
-            )) {
-                SelectionCommitResult.Superseded -> return
-                is SelectionCommitResult.Failed -> {
-                    withContext(mainDispatcher) {
-                        reportTocCommitError(committed.error)
-                    }
-                    return
-                }
-                is SelectionCommitResult.SameChapter -> tocChapterChanged = false
-                SelectionCommitResult.Committed -> {}
-            }
-        }
-        this@MangaReaderViewModelShared.chapterChanged = tocChapterChanged
-        // 3) Main 卸旧 A (纯内存) — 在任何 B 网络/DB 读取之前
-        if (isContentSwitch) {
-            withContext(mainDispatcher) {
-                ensureActive()
-                resetContentForSwitch(incoming)
-            }
-        }
+        initializing = true
         try {
-            // 4) IO 读取对账后的书/来源/目录 (同步 DB 查询都在这里)
-            var failure: Throwable? = null
-            val prepared = withContext(IoDispatcher) {
-                try {
-                    BookChapterLoader.upBook(incoming, isSearchBook = isSearchBook)
+            val switch = engineKey != request.key || session == null
+            if (!switch) {
+                val s = session ?: return
+                val st = try {
+                    withContext(IoDispatcher) { s.awaitLoaded() }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Throwable) {
-                    ensureActive()
-                    failure = e
-                    AppLog.put("初始化数据失败\n${e.message}", e)
-                    null
+                    currentCoroutineContext().ensureActive()
+                    if (acceptedKey == request.key && session === s) syncSessionFailure(e)
+                    return
                 }
+                currentCoroutineContext().ensureActive()
+                if (acceptedKey != request.key || session !== s) return
+                if (!st.ready || st.chapters.isEmpty()) {
+                    syncSessionFailure(IllegalStateException(st.error?.message ?: "目录为空"))
+                    return
+                }
+                applyInitialSessionState(s, st, request.key)
+                return
             }
-            // 5) Main 核权后成组接纳 (无 DB/文件 IO); 失败只发布 B 错误, 不继续旧书
-            val accepted = withContext(mainDispatcher) {
-                ensureActive()
-                if (prepared == null) {
-                    _loadState.value = ChapterLoadState.Error(
-                        failure?.message?.let { "初始化数据失败\n$it" } ?: "初始化数据失败"
-                    )
-                    return@withContext false
-                }
-                if (prepared.chapterList.isEmpty()) {
-                    // 目录为空: 发布真实目录失败, 不接纳空目录 (不调用 success)
-                    _loadState.value = ChapterLoadState.Error("目录为空")
-                    return@withContext false
-                }
-                val isSameBook = !isContentSwitch && previousIdentity == requestContentKey
-                _book.value = prepared.book
-                _bookSource.value = prepared.source
-                onBookSourceChanged()
-                _chapterList.value = prepared.chapterList
-                // upBook 结束后 _book 已是 Book, 这里再改 durChapter*, 让 initMangaData 走清缓存分支
-                if (request.overrideIndex >= 0) {
-                    prepared.book.durChapterIndex = request.overrideIndex
-                    prepared.book.durChapterPos = request.overridePos
-                }
 
-                initManga(prepared.book, isSameBook)
-                true
+            // 换内容: 先取消旧观察并等旧内容任务收尾, 再保存一次旧进度, 然后绑定 Session。
+            val oldListener = sessionStateJob
+            sessionListenerOwner = null
+            sessionStateJob = null
+            oldListener?.cancel()
+            val previousKey = engineKey
+            val handoff = if (previousKey != null) {
+                takeProgressSnapshot(forHandoff = true)
+            } else null
+            // 旧任务收尾与旧进度落库不可被替换请求截断; 之后 ensureActive 让取消透传且不绑新书。
+            withContext(NonCancellable) {
+                val retired = retireBookContentTasks()
+                oldListener?.join()
+                retired?.join()
+                if (handoff != null) {
+                    ChapterProgressStore.saveAwait(handoff)
+                }
             }
-            if (accepted) request.success()
+            if (handoff != null) uploadHandoffProgress(handoff)
+            currentCoroutineContext().ensureActive()
+            if (acceptedKey != request.key) return
+
+            val s = BookSessionStore.bind(sessionOwner, request.book)
+            session = s
+            s.attachReader(sessionOwner) { activeTocProgress() }
+            if (acceptedKey != request.key || session !== s) return
+            resetContentForSwitch(request.book.asBook().sessionCopy())
+
+            val st = try {
+                withContext(IoDispatcher) { s.awaitLoaded() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                currentCoroutineContext().ensureActive()
+                if (acceptedKey == request.key && session === s) syncSessionFailure(e)
+                return
+            }
+            currentCoroutineContext().ensureActive()
+            if (acceptedKey != request.key || session !== s) return
+            if (st.key != acceptedKey) {
+                // Session 在初始化期间已成功换源: 以最新内容键接管, 不重复拉取/迁移。
+                acceptedKey = st.key
+                acceptedRef = BookRef.Stored(st.book.sessionCopy())
+            }
+            val targetKey = acceptedKey ?: return
+            if (st.key != targetKey || !st.ready || st.chapters.isEmpty()) {
+                syncSessionFailure(IllegalStateException(st.error?.message ?: "目录为空"))
+                return
+            }
+            applyInitialSessionState(s, st, targetKey)
+        } finally {
+            initializing = false
+        }
+    }
+
+    private suspend fun applyInitialSessionState(
+        s: BookSession,
+        st: BookSessionState,
+        key: BookContentKey,
+    ) {
+        if (session !== s || acceptedKey != key || st.key != key) return
+        val list = sessionChapters(st)
+        if (list.isEmpty()) {
+            syncSessionFailure(IllegalStateException("章节列表为空"))
+            return
+        }
+        val mergedBook = mergeSessionBook(
+            st,
+            current = if (engineKey == key) _book.value else null,
+        )
+        _book.value = mergedBook
+        _bookSource.value = st.source?.copy()
+        _chapterList.value = list
+        val selected = pendingTocSelection?.takeIf { it.bookKey == key }
+        val locateIndex = pendingLocateIndex
+        val locatePos = pendingLocatePos
+        pendingTocSelection = null
+        pendingLocateIndex = null
+        var failure: Throwable? = null
+        if (selected != null) {
+            if (list.any { it.url == selected.chapterUrl }) {
+                try {
+                    withContext(NonCancellable) {
+                        ChapterProgressStore.writeSelection(
+                            mergedBook, selected.chapterUrl, selected.position,
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    failure = e
+                }
+            } else {
+                // 已知章址不在目标 Session 目录: 明确失败, 不按书内旧位置打开。
+                // 沿用 pendingTocSelection 保留本次选择, 待目录更新或重试按原章址恢复。
+                failure = IllegalStateException("章节已不在当前目录: ${selected.chapterUrl}")
+            }
+        }
+        if (session !== s || acceptedKey != key || st.key != key) return
+        if (failure != null) {
+            if (selected != null && pendingTocSelection == null) {
+                pendingTocSelection = selected
+            }
+            syncSessionFailure(failure)
+            return
+        }
+        val currentList = _chapterList.value
+        val currentBook = _book.value ?: mergedBook
+        var tocChanged = false
+        val openedIndex: Int
+        val openedPage: Int
+        when {
+            selected != null -> {
+                val index = currentList.indexOfFirst { it.url == selected.chapterUrl }
+                if (index < 0) return
+                // 目录选章是显式定位: 即使章号未变也不让入场云同步覆盖所选位置。
+                tocChanged = true
+                currentBook.durChapterIndex = index
+                currentBook.durChapterPos = selected.position
+                currentBook.durChapterTitle = currentList[index].title
+            }
+
+            locateIndex != null -> {
+                if (currentList.isEmpty()) return
+                val index = locateIndex.coerceIn(0, currentList.lastIndex)
+                currentBook.durChapterIndex = index
+                currentBook.durChapterPos = locatePos
+                currentBook.durChapterTitle = currentList[index].title
+            }
+        }
+        val cleanup = initMangaData(currentBook)
+        engineKey = key
+        publishedContentKey = null
+        chapterChanged = tocChanged
+        openedIndex = _durChapterIndex.value
+        openedPage = abs(_durChapterPos.value)
+        cleanup()
+        if (engineKey != key || acceptedKey != key) return
+        startSessionListener(s)
+        publishAcceptedBookRef()
+        // 写入初始选章进度期间到达的新定位优先，在同一页只装载最后的目标。
+        val newerSelection = pendingTocSelection?.takeIf { it.bookKey == key }
+        if (newerSelection != null) {
+            pendingTocSelection = null
+            processTocSelection(newerSelection)
+            return
+        }
+        pendingLocateIndex?.let { index ->
+            pendingLocateIndex = null
+            applyIndexLocate(index.coerceIn(0, _chapterList.value.lastIndex), pendingLocatePos)
+            return
+        }
+        loadContentWindow(clearBeforeLoad = false)
+        if (!st.book.isNotShelf && !chapterChanged && cloudSyncedBookUrl != st.book.bookUrl) {
+            cloudSyncedBookUrl = st.book.bookUrl
+            pullCloudProgress(st.book.sessionCopy())
+        }
+        onPositionRequested?.invoke(openedIndex, openedPage)
+    }
+
+    private suspend fun processTocSelection(selection: ChapterSelection) {
+        val s = session ?: return
+        if (acceptedKey != selection.bookKey || engineKey != selection.bookKey) return
+        val st = try {
+            withContext(IoDispatcher) { s.awaitLoaded() }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            withContext(mainDispatcher) {
-                ensureActive()
-                AppLog.put("初始化数据失败\n${e.message}", e)
-                _loadState.value = ChapterLoadState.Error("初始化数据失败\n${e.message}")
+            currentCoroutineContext().ensureActive()
+            if (session === s) reportTocCommitError(e)
+            return
+        }
+        currentCoroutineContext().ensureActive()
+        if (session !== s || acceptedKey != selection.bookKey) return
+        if (st.key != selection.bookKey) return
+        val list = sessionChapters(st)
+        val windowUpdate = reconcileChapterWindow(list)
+        val merged = mergeSessionBook(st)
+        _book.value = merged
+        _bookSource.value = st.source?.copy()
+        val plannedIndex = list.indexOfFirst { it.url == selection.chapterUrl }
+        if (plannedIndex < 0) {
+            windowUpdate?.let { applyWindowUpdate(it) }
+            publishAcceptedBookRef()
+            AppLog.put("选章失败: 章节已不在当前目录 ${selection.chapterUrl}")
+            return
+        }
+        var failure: Throwable? = null
+        try {
+            withContext(NonCancellable) {
+                ChapterProgressStore.writeSelection(merged, selection.chapterUrl, selection.position)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            failure = e
+        }
+        if (session !== s || acceptedKey != selection.bookKey ||
+            engineKey != selection.bookKey || st.key != selection.bookKey
+        ) return
+        if (failure != null) {
+            windowUpdate?.let { applyWindowUpdate(it) }
+            publishAcceptedBookRef()
+            reportTocCommitError(failure)
+            return
+        }
+        val currentList = _chapterList.value
+        val index = currentList.indexOfFirst { it.url == selection.chapterUrl }
+        if (index < 0) return
+        val currentBook = _book.value ?: merged
+        currentBook.durChapterIndex = index
+        currentBook.durChapterPos = selection.position
+        currentBook.durChapterTitle = currentList[index].title
+        activeChapterUrl = null
+        targetChapterUrl = selection.chapterUrl
+        _durChapterIndex.value = index
+        _durChapterPos.value = abs(selection.position)
+        _durChapter.value = currentList[index]
+        _loadState.value = ChapterLoadState.Loading
+        windowUpdate?.detach?.invoke()
+        windowUpdate?.resetPreDownloader?.reset()
+        publishAcceptedBookRef()
+        // 先清空旧批次，再为新一批图片登记定位，同章重开也不会消耗在旧画面上。
+        loadContent()
+        onPositionRequested?.invoke(index, abs(selection.position))
+    }
+
+    private suspend fun applyIndexLocate(index: Int, pos: Int) {
+        val key = acceptedKey ?: return
+        if (engineKey != key || index !in _chapterList.value.indices) return
+        // 普通定位同章保持实际阅读位置 (对照既有语义, 不重开); TOC 选章才走重开路径。
+        if (activeChapterUrl != null && _durChapterIndex.value == index &&
+            curMangaChapter != null
+        ) {
+            publishAcceptedBookRef()
+            return
+        }
+        if (openChapter(index, pos)) {
+            onPositionRequested?.invoke(_durChapterIndex.value, abs(_durChapterPos.value))
+        }
+    }
+
+    private fun startSessionListener(s: BookSession) {
+        sessionStateJob?.cancel()
+        sessionListenerOwner = s
+        sessionStateJob = scope.launch(mainDispatcher) {
+            s.state.collect { st ->
+                onSessionState(s, st)
             }
         }
     }
 
-    /** 普通本地保存: 写入当前书内容任务, 换内容/退出随子树退休。 */
-    private fun launchLocalSave(snapshot: ChapterProgressSnapshot): Job =
-        contentScope.launch(IoDispatcher) { saveReadAwait(snapshot) }
+    private suspend fun onSessionState(s: BookSession, st: BookSessionState) {
+        if (sessionListenerOwner !== s || session !== s) return
+        val accepted = acceptedKey ?: return
+        if (st.key != engineKey) {
+            if (!st.ready || st.chapters.isEmpty()) return
+            if (st.key != accepted) {
+                // Session 成功换源后的内容键变化: 按 Session 已接纳状态切换实际引擎。
+                switchEngineToSessionState(s, st)
+            }
+            return
+        }
+        if (st.key != accepted) return
 
-    /** 旧章不在新目录时抑制进度保存; 切到新目录里的章后解除。 */
-    private var staleProgressChapterUrl: String? = null
+        if (session !== s || acceptedKey != accepted || engineKey != accepted || st.key != accepted) {
+            return
+        }
+        var windowUpdate: MangaWindowUpdate? = null
+        var publish = false
+        if (st.chapters !== lastSessionChapters) {
+            val chapters = sessionChapters(st)
+            windowUpdate = reconcileChapterWindow(chapters)
+        }
+        if (st.book !== lastSessionBook) {
+            _book.value = mergeSessionBook(st)
+            publish = true
+        }
+        if (st.source !== _bookSource.value && st.source != _bookSource.value) {
+            _bookSource.value = st.source?.copy()
+            publish = true
+        }
+        windowUpdate?.let { applyWindowUpdate(it) }
+        if (publish) publishAcceptedBookRef()
+    }
 
-    /** 普通进度快照的选择意图门禁: 切章/刷新与普通写入按 owner 串行。 */
-    private val progressWriteGate = ChapterProgressWriteGate()
+    private suspend fun switchEngineToSessionState(s: BookSession, st: BookSessionState) {
+        val targetKey = st.key
+        val retired = retireBookContentTasks()
+        retired?.join()
+        currentCoroutineContext().ensureActive()
+        if (session !== s || sessionListenerOwner !== s) return
+        if (acceptedKey != targetKey) {
+            // 会话自己的换源发布 (调用方已让 Session 完成迁移/事务): 接管最新键。
+            acceptedKey = targetKey
+            acceptedRef = BookRef.Stored(st.book.sessionCopy())
+        }
+        val chapters = sessionChapters(st)
+        if (chapters.isEmpty()) return
+        val book = mergeSessionBook(st, current = null)
+        _book.value = book
+        _bookSource.value = st.source?.copy()
+        _chapterList.value = chapters
+        publishedContentKey = null
+        activeChapterUrl = null
+        _loadState.value = ChapterLoadState.Loading
+        val cleanup = initMangaData(book)
+        engineKey = targetKey
+        cleanup()
+        chapterChanged = false
+        publishAcceptedBookRef()
+        loadContentWindow(clearBeforeLoad = false)
+        onPositionRequested?.invoke(_durChapterIndex.value, abs(_durChapterPos.value))
+    }
 
-    /** 施加点同章 no-op 判据与施加资格核验使用的 owner 门禁。 */
-    fun progressGate(): ChapterProgressWriteGate = progressWriteGate
+    private fun syncSessionFailure(e: Throwable) {
+        AppLog.put("初始化数据失败\n${e.message}", e)
+        _loadState.value = ChapterLoadState.Error("初始化数据失败\n${e.message}")
+    }
 
-    /** detach 发生时的装载代际; 同代旧图片正文迟到发布不得解除 detach。 */
-    private var staleProgressGeneration = -1
+    /** 会话目录引用变化时接纳; 与上次会话目录内容相同则复用现有引擎目录。 */
+    private fun sessionChapters(st: BookSessionState): List<BookChapter> {
+        val previous = lastSessionChapters
+        if (st.chapters === previous) return _chapterList.value
+        lastSessionChapters = st.chapters
+        if (previous != null && previous == st.chapters && _chapterList.value == st.chapters) {
+            return _chapterList.value
+        }
+        return st.chapters.map { it.copy() }
+    }
+
+    private class MangaWindowUpdate(
+        val detach: () -> Unit,
+        val reloadIndices: List<Int>,
+        val reposition: Boolean,
+        val resetPreDownloader: ChapterPreDownloader?,
+    )
+
+    /**
+     * 目录更新后按章址重对三章窗口 (主线程调用, 仅改内存状态)。
+     *
+     * 活动章仍在目录时按新序号重定位并保留 URL 相同的有效正文 (仅同步章序号/章数/章名),
+     * 摘除 URL 失配的邻章; 活动章消失时清空整个旧窗口, 不把旧邻章提升为当前章。
+     * 任务取消动作由返回的 [MangaWindowUpdate] 在状态提交后执行，缺失槽位按 reloadIndices 补载。
+     */
+    private fun reconcileChapterWindow(chapters: List<BookChapter>): MangaWindowUpdate? {
+        if (chapters === _chapterList.value) return null
+        val previous = _chapterList.value
+        val previousIndex = _durChapterIndex.value
+        val activeUrl = activeChapterUrl
+        val targetUrl = targetChapterUrl ?: activeUrl ?: previous.getOrNull(previousIndex)?.url
+        // 原序号是否仍一一对应原章址; 否则预下载的按序号计数/在途任务属于失配邻章, 提交后清退。
+        val indicesReusable = chapters.size >= previous.size && previous.indices.all { i ->
+            val old = previous[i]
+            val new = chapters[i]
+            old.url == new.url && old.index == new.index
+        }
+        val resetPreDownloader = if (indicesReusable) null else preDownloader
+        _chapterList.value = chapters
+        val detach = loadGuard.detachOutside(0, clearAll = true)
+        _generation.update { it + 1 }
+        resetAdjacentLoadState()
+        val mapped = targetUrl?.let { url -> chapters.indexOfFirst { it.url == url } } ?: -1
+        if (mapped < 0) {
+            // 目标章址已从新目录移除: 清空三槽并取消无效正文/发布关联, 不按旧序号自动打开别章。
+            prevMangaChapter = null
+            curMangaChapter = null
+            nextMangaChapter = null
+            activeChapterUrl = null
+            targetChapterUrl = targetUrl
+            publishedContentKey = null
+            _durChapter.value = null
+            _loadState.value = ChapterLoadState.Error("当前章节已移除")
+            return MangaWindowUpdate(detach, emptyList(), reposition = false, resetPreDownloader)
+        }
+        val center = chapters[mapped]
+        val wasError = _loadState.value is ChapterLoadState.Error
+        _durChapterIndex.value = mapped
+        _durChapter.value = center
+        targetChapterUrl = targetUrl
+        val oldCur = curMangaChapter
+        val keptCur = oldCur?.takeIf {
+            activeUrl != null && activeUrl == targetUrl && it.chapter.url == activeUrl
+        }?.rebaseMangaChapter(center, chapters.size)
+        curMangaChapter = keptCur
+        if (keptCur == null) activeChapterUrl = null
+        prevMangaChapter = chapters.getOrNull(mapped - 1)?.let { target ->
+            prevMangaChapter?.takeIf { it.chapter.url == target.url }
+                ?.rebaseMangaChapter(target, chapters.size)
+        }
+        nextMangaChapter = chapters.getOrNull(mapped + 1)?.let { target ->
+            nextMangaChapter?.takeIf { it.chapter.url == target.url }
+                ?.rebaseMangaChapter(target, chapters.size)
+        }
+        if (keptCur == null) _loadState.value = ChapterLoadState.Loading
+        val reload = chapterWindowIndices(mapped).filter { index ->
+            if (index !in chapters.indices) return@filter false
+            when (index - mapped) {
+                -1 -> prevMangaChapter == null
+                0 -> curMangaChapter == null
+                else -> nextMangaChapter == null
+            }
+        }
+        val reposition = mapped != previousIndex ||
+            (keptCur != null && oldCur.chapter.index != center.index) ||
+            (activeUrl != null && keptCur == null) ||
+            (keptCur == null && wasError)
+        return MangaWindowUpdate(detach, reload, reposition, resetPreDownloader)
+    }
+
+    /** 保留已装载图片与页序, 只把章信息与页内章序号/章数同步到新目录。 */
+    private fun MangaChapter.rebaseMangaChapter(target: BookChapter, chapterSize: Int): MangaChapter {
+        var changed = chapter != target
+        val rebasedPages = pages.map { page ->
+            when (page) {
+                is MangaPage -> {
+                    if (page.chapterIndex == target.index && page.chapterSize == chapterSize &&
+                        page.mChapterName == target.title
+                    ) {
+                        page
+                    } else {
+                        changed = true
+                        page.copy(
+                            chapterIndex = target.index,
+                            chapterSize = chapterSize,
+                            mChapterName = target.title,
+                        ).also { it.imageCount = page.imageCount }
+                    }
+                }
+                is ReaderLoading -> {
+                    val message = when {
+                        page.mMessage == "阅读 ${chapter.title}" -> "阅读 ${target.title}"
+                        page.isVolume && page.mMessage == chapter.title -> target.title
+                        else -> page.mMessage
+                    }
+                    if (page.chapterIndex == target.index && message == page.mMessage) page else {
+                        changed = true
+                        page.copy(chapterIndex = target.index, mMessage = message)
+                    }
+                }
+                else -> page
+            }
+        }
+        return if (changed) copy(chapter = target, pages = rebasedPages) else this
+    }
+
+    /** 目录更新后的任务取消与补载在主线程状态提交后执行。 */
+    private fun applyWindowUpdate(update: MangaWindowUpdate) {
+        update.detach()
+        update.resetPreDownloader?.reset()
+        upContent()
+        update.reloadIndices.forEach { loadContent(it) }
+        if (update.reposition) {
+            onPositionRequested?.invoke(_durChapterIndex.value, abs(_durChapterPos.value))
+        }
+    }
+
+    /**
+     * 会话书籍字段合入引擎副本; 漫画的实时页位置按当前阅读状态回灌后再合并。
+     *
+     * @param current 需要保留引擎进度的当前书; null = 新内容, 按 Session 已迁移进度。
+     */
+    private fun mergeSessionBook(
+        st: BookSessionState,
+        current: Book? = _book.value,
+    ): Book {
+        val base = current ?: st.book
+        if (current != null && current !== st.book) {
+            current.durChapterIndex = _durChapterIndex.value
+            current.durChapterPos = chapterPosFor(_durChapterIndex.value)
+            current.durChapterTitle = _durChapter.value?.title ?: current.durChapterTitle
+        }
+        lastSessionBook = st.book
+        return st.mergeInto(base)
+    }
+
+    /** 刷新路由冷恢复种子; 只提交当前已接纳书籍的独立快照。 */
+    private fun publishAcceptedBookRef() {
+        val book = _book.value ?: return
+        acceptedKey ?: return
+        _acceptedBookRef.value = BookRef.Stored(book.sessionCopy())
+    }
 
     /** 已接纳当前图片正文的章地址; 目录交换后用地址判断内容归属。 */
     private var activeChapterUrl: String? = null
 
+    /** 当前内容冻结的目标章址; 正文未发布或目标已被目录移除时保留, 重试/目录接纳按它定位而非旧序号。 */
+    private var targetChapterUrl: String? = null
+
     /** 本书里当前图片正文真实发布时的书键 (半初始化/失败的书不登记)。 */
     private var publishedContentKey: BookContentKey? = null
-
-    /** 本书当前图片正文是否真实发布且处于 [index] 章 (目录选章同章 no-op 的发布身份证据)。 */
-    fun isPublishedSameChapter(key: BookContentKey, index: Int): Boolean {
-        if (publishedContentKey != key || curMangaChapter == null) return false
-        val url = activeChapterUrl ?: return false
-        val chapter = _chapterList.value.firstOrNull { it.url == url } ?: return false
-        return chapter.index == index
-    }
-
-    /** 目录选章进度提交: owner 门禁内核验本请求仍是最新接纳、真实已发布章已是所选则
-     *  零写保持; 否则 await 两列 PATCH, 成功同锁内把旧章登记 stale (旧装载任务的迟到
-     *  发布经 acceptLoadedChapterLocked 按 stale+代际拦截)、失效旧发布身份并把选中章设
-     *  为当前目标; 失败内存状态完全不改并返回 [Failed]。锁内不碰 loadGuard 清退 (cancel
-     *  会同线程直跑收尾回调重入门禁): 旧 loader 由 stale/代际拦与 openChapter 装载替换收尾。 */
-    suspend fun commitTocSelection(
-        bookUrl: String,
-        index: Int,
-        pos: Int,
-        generation: Long?,
-        sameKey: BookContentKey?,
-    ): SelectionCommitResult = ChapterProgressStore.commitChapterSelection(
-        progressWriteGate,
-        isLatestRequest = { generation == null || tocRequestGeneration == generation },
-        isRealSameChapter = {
-            if (sameKey == null || !isPublishedSameChapter(sameKey, index)) {
-                null
-            } else {
-                val url = activeChapterUrl
-                val mapped = _chapterList.value.firstOrNull { it.url == url }
-                if (mapped != null) ChapterPositionAt(mapped.index, durChapterPos.value) else null
-            }
-        },
-        write = { AppDbProviders.get().bookDao.upDurChapter(bookUrl, index, pos) },
-        onCommittedLocked = {
-            // 登记目标章旧地址为 stale: 旧装载任务的迟到发布经 acceptPublishedChapterLocked 拦截
-            val staleUrl = _chapterList.value.getOrNull(index)?.url
-            if (staleUrl != null) {
-                staleProgressChapterUrl = staleUrl
-                staleProgressGeneration = _generation.value
-            }
-            // 三章清/换代/旧代租约收回复用既有 locked helper (clearMangaChapterLocked
-            // 自带 loadGuard.clear, 与页内 openChapter→loadContent 的清退同一口径)
-            clearMangaChapterLocked()
-            _durChapterIndex.value = index
-            _durChapterPos.value = pos * (if (pos < 0) -1 else 1)
-            _loadState.value = ChapterLoadState.Loading
-        },
-    )
 
     /** 同书选章提交失败的既有错误通道 (错误页 + 日志), 目标保留待用户重新选择。 */
     fun reportTocCommitError(error: Throwable) {
@@ -725,28 +1040,20 @@ class MangaReaderViewModelShared(
         _loadState.value = ChapterLoadState.Error("提交选章进度失败\n${error.message}")
     }
 
-    /** 最新目录选章请求的交接代次 (fresh 固定槽消费才设置; 普通 locator 作废)。 */
-    @Volatile
-    var tocRequestGeneration: Long? = null
-
     /**
      * 交接快照落库后的云端收尾: 独立 scope, 不进入新书装载等待 (时机与次数同原交接)。
      */
     private fun uploadHandoffProgress(snapshot: ChapterProgressSnapshot) {
+        val syncBookProgressPlus = config.syncBookProgressPlus
         progressSyncScope.launch {
             postEvent(EventBus.UP_BOOKSHELF, snapshot.book.bookUrl)
             if (snapshot.book.isNotShelf) return@launch
-            if (config.syncBookProgressPlus) {
+            if (syncBookProgressPlus) {
                 AppWebDavShared.syncProgress(book = snapshot.book, manual = false)
             } else {
                 uploadProgressAwait(snapshot.book.bookUrl)
             }
         }
-    }
-
-    /** 书源变更回调 (对应 app 端 BaseReadViewModel.onBookSourceChanged), 子类可扩展。 */
-    private fun onBookSourceChanged() {
-        // app 端重新构造 rateLimiter, shared 版本暂不下沉 ConcurrentRateLimiter (无核心业务依赖)
     }
 
     /**
@@ -756,34 +1063,16 @@ class MangaReaderViewModelShared(
      * 清空 manga 章节缓存 + loading/download 状态。
      *
      * @param book 当前书籍
-     * @param isDiffBook 是否不同书 (true 时清缓存 + 重置 ReadTimeRecorder)
+     * @return 状态提交后执行的先清退旧任务、再复位本批预下载器的动作
      */
-    private suspend fun initMangaData(
-        book: Book,
-        isDiffBook: Boolean = _book.value?.bookUrl != book.bookUrl,
-    ) = progressWriteGate.withState {
-        initMangaDataLocked(book, isDiffBook)
-    }
-
-    private suspend fun initMangaDataLocked(
-        book: Book,
-        isDiffBook: Boolean = _book.value?.bookUrl != book.bookUrl,
-    ) {
-        if (isDiffBook) {
-            staleProgressChapterUrl = null
-            staleProgressGeneration = -1
-            activeChapterUrl = null
-        }
+    private fun initMangaData(book: Book): () -> Unit {
+        activeChapterUrl = null
         _book.value = book
-        if (isDiffBook) {
-            ReadTimeRecorder.setBook(ReadTimeRecorder.Source.MANGA, book.name)
-        }
+        ReadTimeRecorder.setBook(ReadTimeRecorder.Source.MANGA, book.name)
         // chapterSize/simulatedChapterSize 是派生属性, 随 _chapterList 自动跟进, 无需在此同步
-        if (isDiffBook || _durChapterIndex.value != book.durChapterIndex) {
-            _durChapterIndex.value = book.durChapterIndex
-            _durChapterPos.value = book.durChapterPos * (if (book.durChapterPos < 0) -1 else 1)
-            clearMangaChapterLocked()
-        }
+        _durChapterIndex.value = book.durChapterIndex
+        _durChapterPos.value = book.durChapterPos * (if (book.durChapterPos < 0) -1 else 1)
+        val detach = clearMangaChapterState()
         // `> 0` 守卫: 目录还没装载时上界为 0, 无守卫会把进度直接抹成第一章并落库
         // (口径同 onChapterListUpdated 里的 simulatedChapterSize > 0)
         if (simulatedChapterSize > 0 && _durChapterIndex.value !in 0 until simulatedChapterSize) {
@@ -791,42 +1080,20 @@ class MangaReaderViewModelShared(
             _durChapterIndex.value = 0
             _durChapterPos.value = 0
         }
-        loadGuard.clear()
-        preDownloader.reset()
-    }
-
-    /**
-     * 初始化漫画 (对应 app 端 ReadMangaViewModel.initManga)。
-     *
-     * 调用 [initMangaData] 同步状态, 然后根据 isSameBook 决定首次加载或刷新,
-     * 最后处理章节跳转 / 进度同步 / 自动换源 (后者留 app 端薄壳)。
-     */
-    private suspend fun initManga(book: Book, isSameBook: Boolean) {
-        initMangaData(book, isDiffBook = !isSameBook)
-        // 开始加载内容
-        if (!isSameBook) loadContent()
-        else loadOrUpContent()
-
-        if (chapterChanged) {
-            // 有章节跳转不同步阅读进度
-            chapterChanged = false
-        } else if (!book.isNotShelf) {
-            // 进度同步 (对照 app 端 initManga: syncBookProgressPlus → syncProgress 三路比对 + 确认框;
-            // 非 plus 路径的 syncBookProgress 自动应用仍留 app 端薄壳)
-            if (cloudSyncedBookUrl != book.bookUrl) {
-                cloudSyncedBookUrl = book.bookUrl
-                pullCloudProgress(book)
-            }
+        targetChapterUrl = _chapterList.value.getOrNull(_durChapterIndex.value)?.url
+        val downloader = preDownloader
+        return {
+            detach()
+            downloader.reset()
         }
-        // 自动换源留 app 端薄壳 (autoChangeSource 依赖 BaseReadViewModel)
     }
 
-    fun clearMangaChapter() = progressWriteGate.withStateBlocking {
-        clearMangaChapterLocked()
+    fun clearMangaChapter() {
+        clearMangaChapterState()()
     }
 
-    /** 调用方已持 owner 门禁时使用。 */
-    fun clearMangaChapterLocked() {
+    /** 只清理状态并摘下旧任务; 返回的取消动作由调用方在状态提交后执行。 */
+    private fun clearMangaChapterState(): () -> Unit {
         prevMangaChapter = null
         curMangaChapter = null
         nextMangaChapter = null
@@ -834,9 +1101,9 @@ class MangaReaderViewModelShared(
         // 换代自增 (内容保持已发布批次, 原版旧内容在加载覆盖层下可见): 已发布批次的代际
         // 落后于新请求, 消费端凭内容自身代际拒绝旧批, 不靠清空 items 修时序
         _generation.update { it + 1 }
-        // 换代后同步清退旧装载标记与在途 loader: 标记留到新代会永久堵住该章的重试。
-        // 放在换代之后, 旧回调的释放与发布都先被代际拦住
-        loadGuard.clear()
+        // 换代后同步摘下旧装载标记与在途 loader: 标记留到新代会永久堵住该章的重试。
+        // 放在换代之后, 旧回调的释放与发布都先被代际拦住; 取消动作由调用方在状态提交后执行
+        return loadGuard.detachOutside(0, clearAll = true)
     }
 
     /** 窗口移位/换代时清空前后章占位态 (旧槽位含义已失效)。 */
@@ -846,11 +1113,27 @@ class MangaReaderViewModelShared(
     }
 
     /**
+     * 当前可装载的目标章序号: 已知目标章址按址在新目录定位, 已失配返回 null;
+     * 尚无目标章址 (无已知章址首次进入) 时才沿用当前目录序号。
+     */
+    private fun targetLoadIndex(): Int? {
+        val targetUrl = targetChapterUrl ?: return _durChapterIndex.value.takeIf { it >= 0 }
+        val index = _durChapterIndex.value
+        return index.takeIf { _chapterList.value.getOrNull(it)?.url == targetUrl }
+    }
+
+    /**
      * 加载当前章 + 前后章 (对应 app 端 ReadMangaViewModel.loadContent())。
      */
     fun loadContent() {
-        clearMangaChapter()
-        for (index in chapterWindowIndices(_durChapterIndex.value)) {
+        loadContentWindow(clearBeforeLoad = true)
+    }
+
+    private fun loadContentWindow(clearBeforeLoad: Boolean) {
+        val center = targetLoadIndex() ?: return
+        val detach = if (clearBeforeLoad) clearMangaChapterState() else null
+        detach?.invoke()
+        for (index in chapterWindowIndices(center)) {
             if (index < 0 || index >= chapterSize) continue
             loadContent(index)
         }
@@ -860,22 +1143,28 @@ class MangaReaderViewModelShared(
      * 加载或刷新当前章 (对应 app 端 ReadMangaViewModel.loadOrUpContent)。
      */
     fun loadOrUpContent() {
+        loadOrUpContent(targetLoadIndex() ?: return)
+    }
+
+    private fun loadOrUpContent(center: Int) {
         if (curMangaChapter == null) {
             // 对照原版 "重新加载" 按钮: 先显示加载中再重载 (原版 loadingRowVisible=true → retryVisible=false → loadOrUpContent);
             // 漏置加载态会导致失败页点击重载后 error 消失、转圈也不出现 → 无任何反馈
             _loadState.value = ChapterLoadState.Loading
-            loadContent(_durChapterIndex.value)
+            loadContent(center)
         } else upContent()
-        if (nextMangaChapter == null) loadContent(_durChapterIndex.value + 1)
-        if (prevMangaChapter == null) loadContent(_durChapterIndex.value - 1)
+        if (nextMangaChapter == null) loadContent(center + 1)
+        if (prevMangaChapter == null) loadContent(center - 1)
     }
 
     /**
      * 解析第 [index] 章: **内存目录优先, 库兜底** (实现已收敛至
      * [io.legado.app.model.chapter.resolveChapter], 四模式共用)。
      */
-    private suspend fun resolveChapter(book: Book, index: Int): BookChapter? =
-        resolveChapterShared(book, index, _chapterList.value)
+    private suspend fun resolveChapter(book: Book, index: Int): BookChapter? {
+        val chapters = _chapterList.value
+        return withContext(IoDispatcher) { resolveChapterShared(book, index, chapters) }
+    }
 
     /**
      * 加载指定章节正文 (对应 app 端 ReadMangaViewModel.loadContent(index))。
@@ -896,42 +1185,39 @@ class MangaReaderViewModelShared(
         val source = _bookSource.value
         // 预下载器同样冻结: 旧轮次的完成回调不得改到换代后的新实例计数
         val preDownloader = this.preDownloader
-        // launchIfIdleLeased (不做同章替换): 本任务只负责启动下载 (download 内部的
-        // Coroutine.async 跑在独立 downloadScope 上, 不随本任务取消), 装载标记必须
-        // 活到 [contentLoadFinish] 回调 —— 原版同款 (removeLoading 只在 contentLoadFinish 入口)
-        guard.launchIfIdleLeased(index) { lease ->
-            // 未交接给下载/contentLoadFinish 的路径 (早退 / 抛错 / 取消) 必须自己释放标记,
-            // 否则该章永久堵住: 后续 loadContent 与重试按钮全被装载权挡下
-            var handedOff = false
+        // 同一章已有装载任务时不重复启动 (原版 addLoading 失败即放弃)。
+        // 任务寿命覆盖缓存读取、下载与结果收尾, 装载标记随任务结束自然清理
+        guard.launchIfNoJob(index) {
             try {
                 val chapter = resolveChapter(book, index)
                     ?: run {
-                        if (index < simulatedChapterSize) {
+                        if (isSameLaunchOrigin(book, source, generation) &&
+                            index < simulatedChapterSize
+                        ) {
                             upToc(true)
                         }
-                        return@launchIfIdleLeased
+                        return@launchIfNoJob
                     }
-                // 前/后章装载中占位: 在主线程按此刻槽位置态 (与切章门禁内的整槽重置同线程串行,
-                // 异步线程按发起时槽位写会与切章重置交错而卡在 Loading); 解析失败/越界不置态
-                withContext(mainDispatcher) {
-                    when (chapterWindowSlotOf(index, _durChapterIndex.value)) {
-                        ChapterWindowSlot.PREV -> _prevLoadState.value = ChapterLoadState.Loading
-                        ChapterWindowSlot.NEXT -> _nextLoadState.value = ChapterLoadState.Loading
-                        ChapterWindowSlot.CUR, null -> Unit
-                    }
+                // 前/后章装载中占位: 主线程按此刻槽位置态, 与切章/目录接纳同线程串行;
+                // 解析失败/越界/旧代不置态
+                if (!isSameLaunchOrigin(book, source, generation)) return@launchIfNoJob
+                when (chapterWindowSlotOf(index, _durChapterIndex.value)) {
+                    ChapterWindowSlot.PREV -> _prevLoadState.value = ChapterLoadState.Loading
+                    ChapterWindowSlot.NEXT -> _nextLoadState.value = ChapterLoadState.Loading
+                    ChapterWindowSlot.CUR, null -> Unit
                 }
                 // 本地书 (含媒体/漫画目录书) 的正文按需解析/列举目录, 是同步磁盘/远程目录读取:
                 // 不能占主线程 (iOS/鸿蒙主线程同步桥会直接失败), 与文本正文读取同走 IO
                 val cached = withContext(IoDispatcher) { BookStorageProviders.get().getContent(book, chapter) }
                 if (cached != null) {
-                    contentLoadFinish(chapter, cached, book, source, generation, lease)
-                    handedOff = true
+                    contentLoadFinish(chapter, cached, book, source, generation)
                 } else {
+                    // 直接在本任务里等下载跑完: 任务结束即代表这章装载结束; 正文挂内容任务,
+                    // 不随后台预下载取消
                     download(
-                        downloadScope, chapter, book = book, source = source,
-                        generation = generation, lease = lease, preDownloader = preDownloader,
+                        chapter, book = book, source = source,
+                        generation = generation, preDownloader = preDownloader,
                     )
-                    handedOff = true
                 }
             } catch (e: CancellationException) {
                 // 切章/切书作废不是错误: 旧代码用 runCatching 整包, 把取消当成失败打了
@@ -949,9 +1235,6 @@ class MangaReaderViewModelShared(
                     generation = generation,
                     state = ChapterLoadState.Error("加载正文出错\n${e.message}"),
                 )
-            } finally {
-                // 交接给结果处理的路径由那条链路在解析/发布完成后归还; 其余路径在这里还
-                if (!handedOff) lease.release()
             }
         }
     }
@@ -968,32 +1251,26 @@ class MangaReaderViewModelShared(
         book: Book,
         source: BookSource?,
         generation: Int,
-        lease: ChapterLoadingGuard.LoadLease,
         errorMsg: String = "加载内容失败",
-        canceled: Boolean = false,
     ) {
-        try {
-            handleContentLoaded(chapter, content, errorMsg, canceled, book, source, generation)
-        } finally {
-            // 标记活到正文解析与成功/失败/取消/早退全部处理完; 只有本任务租约能归还
-            lease.release()
-        }
+        handleContentLoaded(chapter, content, errorMsg, book, source, generation)
     }
 
     private suspend fun handleContentLoaded(
         chapter: BookChapter,
         content: String?,
         errorMsg: String,
-        canceled: Boolean,
         book: Book,
         source: BookSource?,
         generation: Int,
     ) {
         // 发起身份 (书名址 + 书源 + 代际) 已不是当前身份即整批作废: 同 URL 换源也据此拦下
-        if (!isSameLaunchOrigin(book, source, generation)) return
-        if (canceled) return
-        // 入口槽位只用于早退, 不决定发布位置: 相邻切章不换代, 提交时当前章可能已变
-        if (chapterWindowSlotOf(chapter.index, _durChapterIndex.value) == null) return
+        val valid = withContext(mainDispatcher) {
+            if (!isSameLaunchOrigin(book, source, generation)) return@withContext false
+            // 入口槽位只用于早退, 不决定发布位置: 相邻切章不换代, 提交时当前章可能已变
+            chapterWindowSlotOf(chapter.index, _durChapterIndex.value) != null
+        }
+        if (!valid) return
         if (content == null) {
             publishErrorForSlot(
                 chapter.bookUrl, source, chapter.index, generation, ChapterLoadState.Error(errorMsg)
@@ -1013,21 +1290,17 @@ class MangaReaderViewModelShared(
             )
             return
         }
-        // 接受生成章节 + 发布: 同一主线程段内重核归属/代次, 并按提交时的当前章重算槽位
-        // (入口槽位可能已被相邻切章改写, 旧章结果不得占新章当前位)
+        // 接受生成章节 + 发布: 同一主线程段内重核归属/代次与槽位, 并与目录接纳/切章串行
+        // (入口槽位可能已被相邻切章改写, 旧章或已摘除邻章的结果不得占当前窗口)
         withContext(mainDispatcher) {
             if (!isSameLaunchOrigin(book, source, generation)) return@withContext
             when (chapterWindowSlotOf(chapter.index, _durChapterIndex.value)) {
                 ChapterWindowSlot.CUR -> {
-                    val accepted = progressWriteGate.withStateBlocking {
-                        if (!acceptLoadedChapterLocked(chapter, generation)) return@withStateBlocking false
-                        curMangaChapter = mangaChapter
-                        // 当前图片正文真实发布: 登记本书已生效身份 (同书切章不清, 换书/换源才换);
-                        // 用本批固定的书, 不读活字段冒充本批
-                        publishedContentKey = BookContentKey(book.bookUrl, book.origin)
-                        true
-                    }
-                    if (!accepted) return@withContext
+                    acceptLoadedChapter(chapter)
+                    curMangaChapter = mangaChapter
+                    // 当前图片正文真实发布: 登记本书已生效身份 (同书切章不清, 换书/换源才换);
+                    // 用本批固定的书, 不读活字段冒充本批
+                    publishedContentKey = BookContentKey(book.bookUrl, book.origin)
                     upContent()
                 }
 
@@ -1149,7 +1422,7 @@ class MangaReaderViewModelShared(
      * 加载下一章 (对应 app 端 ReadMangaViewModel.moveToNextChapter)。
      *
      * @param targetPos 目标章的页位置 (null 不指定); 仅滚动跨章 (toFirst=false) 且 owner
-     *   进锁核验通过时应用, 与章索引切换一起写入, 其后的切章保存快照即目标章目标页;
+     *   在主线程核验通过时应用, 与章索引切换一起写入, 其后的切章保存快照即目标章目标页;
      *   显式切章 toFirst=true 无条件归零, 即使同时传入 targetPos
      * @param owner 滚动跨章请求的 owner 快照 ([ChapterMoveOwner]); 非空时与实时状态核对,
      *   任一不符拒绝切章; targetPos 非空必须携带完整 owner
@@ -1161,34 +1434,29 @@ class MangaReaderViewModelShared(
         owner: ChapterMoveOwner? = null,
     ): Boolean {
         if (targetPos != null && owner == null) return false
-        val accepted = progressWriteGate.withLockBlocking {
-            // 进锁后实时核对: 等锁期间 setProgress/openChapter/onSourceChanged 可能已改
-            // 活动状态, 旧中心页请求不得把目标页应用到新活动章
-            val ownerMatches = owner == null || matchesOwner(owner)
-            if (ownerMatches && _durChapterIndex.value < simulatedChapterSize - 1) {
-                // 普通章节翻动实际获接受时，同段使在飞 TOC handoff 失权
-                tocRequestGeneration = null
-                if (toFirst) {
-                    _loadState.value = ChapterLoadState.Loading
-                    _durChapterPos.value = 0
-                } else if (targetPos != null) {
-                    _durChapterPos.value = targetPos
-                }
-                _durChapterIndex.value++
-                prevMangaChapter = curMangaChapter
-                curMangaChapter = nextMangaChapter
-                nextMangaChapter = null
-                resetAdjacentLoadState()
-                curMangaChapter?.chapter?.let { acceptLoadedChapterLocked(it) }
-                    ?: run { activeChapterUrl = null }
-                // 章/页确实变更后才换代: 拒绝路径不得使在途保存票据过期
-                progressWriteGate.markStateChangedLocked()
-                true
-            } else {
-                false
-            }
+        if (owner != null && !matchesOwner(owner)) return false
+        val current = targetLoadIndex() ?: return false
+        if (current >= simulatedChapterSize - 1) return false
+        val nextIndex = current + 1
+        if (toFirst) {
+            _loadState.value = ChapterLoadState.Loading
+            _durChapterPos.value = 0
+        } else if (targetPos != null) {
+            _durChapterPos.value = targetPos
         }
-        if (!accepted) return false
+        _durChapterIndex.value = nextIndex
+        prevMangaChapter = curMangaChapter
+        curMangaChapter = nextMangaChapter
+        nextMangaChapter = null
+        resetAdjacentLoadState()
+        curMangaChapter?.chapter?.let { acceptLoadedChapter(it) }
+        if (curMangaChapter == null) {
+            activeChapterUrl = null
+            targetChapterUrl = _chapterList.value.getOrNull(nextIndex)?.url
+        }
+        val snapshot = takeProgressSnapshot()?.also { snap ->
+            snap.chapter?.let { _durChapter.value = it }
+        }
         if (curMangaChapter == null) {
             _loadState.value = ChapterLoadState.Loading
             loadContent(_durChapterIndex.value)
@@ -1196,7 +1464,7 @@ class MangaReaderViewModelShared(
             upContent()
         }
         loadContent(_durChapterIndex.value + 1)
-        saveRead()
+        snapshot?.let { ChapterProgressStore.enqueueSave(it) }
         curPageChanged()
         return true
     }
@@ -1205,7 +1473,7 @@ class MangaReaderViewModelShared(
      * 加载上一章 (对应 app 端 ReadMangaViewModel.moveToPrevChapter)。
      *
      * @param targetPos 目标章的页位置 (null 不指定); 仅滚动跨章 (toFirst=false) 且 owner
-     *   进锁核验通过时应用, 与章索引切换一起写入, 其后的切章保存快照即目标章目标页;
+     *   在主线程核验通过时应用, 与章索引切换一起写入, 其后的切章保存快照即目标章目标页;
      *   显式切章 toFirst=true 无条件归零, 即使同时传入 targetPos
      * @param owner 滚动跨章请求的 owner 快照 ([ChapterMoveOwner]); 非空时与实时状态核对,
      *   任一不符拒绝切章; targetPos 非空必须携带完整 owner
@@ -1217,39 +1485,36 @@ class MangaReaderViewModelShared(
         owner: ChapterMoveOwner? = null,
     ): Boolean {
         if (targetPos != null && owner == null) return false
-        val accepted = progressWriteGate.withLockBlocking {
-            val ownerMatches = owner == null || matchesOwner(owner)
-            if (ownerMatches && _durChapterIndex.value > 0) {
-                // 普通章节翻动实际获接受时，同段使在飞 TOC handoff 失权
-                tocRequestGeneration = null
-                if (toFirst) {
-                    _loadState.value = ChapterLoadState.Loading
-                    _durChapterPos.value = 0
-                } else if (targetPos != null) {
-                    _durChapterPos.value = targetPos
-                }
-                _durChapterIndex.value--
-                nextMangaChapter = curMangaChapter
-                curMangaChapter = prevMangaChapter
-                prevMangaChapter = null
-                resetAdjacentLoadState()
-                curMangaChapter?.chapter?.let { acceptLoadedChapterLocked(it) }
-                    ?: run { activeChapterUrl = null }
-                // 章/页确实变更后才换代: 拒绝路径不得使在途保存票据过期
-                progressWriteGate.markStateChangedLocked()
-                true
-            } else {
-                false
-            }
+        if (owner != null && !matchesOwner(owner)) return false
+        val current = targetLoadIndex() ?: return false
+        if (current <= 0) return false
+        val prevIndex = current - 1
+        if (toFirst) {
+            _loadState.value = ChapterLoadState.Loading
+            _durChapterPos.value = 0
+        } else if (targetPos != null) {
+            _durChapterPos.value = targetPos
         }
-        if (!accepted) return false
+        _durChapterIndex.value = prevIndex
+        nextMangaChapter = curMangaChapter
+        curMangaChapter = prevMangaChapter
+        prevMangaChapter = null
+        resetAdjacentLoadState()
+        curMangaChapter?.chapter?.let { acceptLoadedChapter(it) }
+        if (curMangaChapter == null) {
+            activeChapterUrl = null
+            targetChapterUrl = _chapterList.value.getOrNull(prevIndex)?.url
+        }
+        val snapshot = takeProgressSnapshot()?.also { snap ->
+            snap.chapter?.let { _durChapter.value = it }
+        }
         if (curMangaChapter == null) {
             loadContent(_durChapterIndex.value)
         } else {
             upContent()
         }
         loadContent(_durChapterIndex.value - 1)
-        saveRead()
+        snapshot?.let { ChapterProgressStore.enqueueSave(it) }
         return true
     }
 
@@ -1268,119 +1533,77 @@ class MangaReaderViewModelShared(
         if (curMangaChapter?.imageCount == _durChapterPos.value + 1) -1 else 1
         )
 
-    /** 目录提交边界读取当前已展示图片章节的真实地址与同一目标位置; 换书/换源/换代后返回 null。 */
-    private fun activeProgressFor(
-        book: Book,
-        expectedUpdater: ChapterTocUpdater,
-        expectedSeq: Int,
-    ): () -> TocActiveProgress {
-        // 冻结短票据: 装载代际 + 已生效书键 + updater/seq; 活动章在提交边界现读。
-        val ownerGeneration = _generation.value
-        val ownerPublished = publishedContentKey
-        return {
-            if (_book.value?.bookUrl != book.bookUrl ||
-                _book.value?.origin != book.origin ||
-                !contentScope.isActive ||
-                tocUpdater !== expectedUpdater ||
-                tocRequestSeq.value != expectedSeq ||
-                ownerPublished?.bookUrl != book.bookUrl ||
-                ownerPublished.origin != book.origin ||
-                publishedContentKey != ownerPublished ||
-                _generation.value != ownerGeneration
-            ) {
-                TocActiveProgress.Preserve
-            } else {
-                val chapterUrl = activeChapterUrl
-                if (chapterUrl == null) {
-                    TocActiveProgress.Preserve
-                } else if (staleProgressChapterUrl != null) {
-                    // 首次缺章: 只上报真实旧 URL; 目录事务据 writer 内当前 DB 判定一次重置。
-                    TocActiveProgress.Reset(chapterUrl, ownerGeneration.toLong())
-                } else {
-                    val index = _durChapterIndex.value
-                    val chapter = _chapterList.value.firstOrNull { it.url == chapterUrl }
-                    // 章已从当前目录消失时仍上报真实 URL; 序号不一致时保持进度不动。
-                    if (chapter != null && chapter.index != index) {
-                        TocActiveProgress.Preserve
-                    } else {
-                        TocActiveProgress.Active(
-                            chapterUrl, _durChapterPos.value, ownerGeneration.toLong()
-                        )
-                    }
-                }
-            }
-        }
+    /** 目录事务提交边界读取真实活动章 (BookSession 切回主线程调用)。 */
+    private fun activeTocProgress(): TocActiveProgress? {
+        val key = engineKey ?: return null
+        if (publishedContentKey != key) return null
+        val chapterUrl = activeChapterUrl ?: return null
+        val index = _durChapterIndex.value
+        val chapter = _chapterList.value.firstOrNull { it.url == chapterUrl } ?: return null
+        if (chapter.index != index) return null
+        // 真实已发布正文才报活动章; 预下载/占位章节不参与目录提交
+        if (curMangaChapter?.chapter?.url != chapterUrl) return null
+        return TocActiveProgress(chapterUrl, chapterPosFor(index))
     }
 
-    private fun acceptLoadedChapterLocked(chapter: BookChapter, requestGeneration: Int? = null): Boolean {
-        // 同 URL 的旧装载任务: 其代际与 detach 发生时相同, 不能解除 stale; 用户显式重选
-        // 会由 clearMangaChapter 换代, 新一轮真实正文发布才允许恢复。
-        if (staleProgressChapterUrl == chapter.url &&
-            requestGeneration != null &&
-            requestGeneration == staleProgressGeneration
-        ) return false
+    private fun acceptLoadedChapter(chapter: BookChapter) {
         activeChapterUrl = chapter.url
-        val mapped = _chapterList.value.indexOfFirst { it.url == chapter.url }
-        if (mapped >= 0) {
-            _durChapterIndex.value = mapped
-            staleProgressChapterUrl = null
-            staleProgressGeneration = -1
-        } else if (staleProgressChapterUrl != null || _chapterList.value.isNotEmpty()) {
-            // 新目录已删该章 (或目录暂空): 保留实际内容与 detach, 不把旧序号当成新进度
-            staleProgressChapterUrl = chapter.url
-            staleProgressGeneration = _generation.value
-        } else {
-            staleProgressChapterUrl = null
-            staleProgressGeneration = -1
-        }
+        targetChapterUrl = chapter.url
+        _chapterList.value.indexOfFirst { it.url == chapter.url }
+            .takeIf { it >= 0 }
+            ?.let { mapped -> _durChapterIndex.value = mapped }
         _durChapter.value = chapter
-        return true
     }
 
-    /** 调用时固定的进度快照 (书/章序/末图编码/已接纳章), 之后的异步保存不再回读当前状态。 */
-    private fun takeProgressSnapshot(): ChapterProgressSnapshot? =
-        progressWriteGate.snapshotBlocking { ticket ->
-            if (staleProgressChapterUrl != null) return@snapshotBlocking null
-            val book = _book.value ?: return@snapshotBlocking null
-            // 只保存当前已生效内容: 换书半初始化/失败期间不把请求书当实际进度落库
-            if (publishedContentKey?.bookUrl != book.bookUrl) return@snapshotBlocking null
-            val chapterUrl = activeChapterUrl ?: return@snapshotBlocking null
-            val expectedChapter = curMangaChapter ?: return@snapshotBlocking null
-            if (expectedChapter.chapter.url != chapterUrl) return@snapshotBlocking null
-            val index = _durChapterIndex.value
-            val chapter = _chapterList.value.firstOrNull { it.url == chapterUrl }
-                ?: return@snapshotBlocking null
-            if (chapter.index != index) return@snapshotBlocking null
-            ChapterProgressSnapshot(
-                book = book,
-                durChapterIndex = index,
-                durChapterPos = chapterPosFor(index),
-                chapter = chapter,
-                chapterUrl = chapterUrl,
-                stillCurrent = { staleProgressChapterUrl == null },
-                writeTicket = ticket,
-            )
-        }
+    /** 主线程采样进度快照 (只读内存并构造回调, 不挂起)。 */
+    private fun takeProgressSnapshot(forHandoff: Boolean = false): ChapterProgressSnapshot? {
+        val book = _book.value ?: return null
+        // 只保存当前已生效内容: 换书半初始化/失败期间不把请求书当实际进度落库
+        if (publishedContentKey?.bookUrl != book.bookUrl) return null
+        val chapterUrl = activeChapterUrl ?: return null
+        val expectedChapter = curMangaChapter ?: return null
+        if (expectedChapter.chapter.url != chapterUrl) return null
+        val index = _durChapterIndex.value
+        val chapter = _chapterList.value.firstOrNull { it.url == chapterUrl }
+            ?: return null
+        if (chapter.index != index) return null
+        val snapshotPos = chapterPosFor(index)
+        return ChapterProgressSnapshot(
+            book = book,
+            durChapterPos = snapshotPos,
+            chapter = chapter,
+            chapterUrl = chapterUrl,
+            // 普通保存落库前复核活动章与页位; 交接快照由底座跳过复核
+            stillCurrent = {
+                activeChapterUrl == chapterUrl && chapterPosFor(index) == snapshotPos
+            },
+            resolveCurrentChapter = { _chapterList.value.firstOrNull { it.url == chapterUrl } },
+            forHandoff = forHandoff,
+        )
+    }
 
     /**
      * 保存阅读进度 (对应 app 端 ReadMangaViewModel.saveRead)。
      *
-     * 书/章/位置在调用时固定, 异步落库只使用快照 —— 之后的换书不会让这次保存写到新书上。
+     * 书/章/位置在主线程固定, 快照入队后由存储层异步落库 —— 之后的换书不会让这次保存写到新书上。
      */
     fun saveRead() {
-        val snapshot = takeProgressSnapshot() ?: return
-        snapshot.chapter?.let { _durChapter.value = it }
-        launchLocalSave(snapshot)
+        val snapshot = takeProgressSnapshot()?.also { snap ->
+            snap.chapter?.let { _durChapter.value = it }
+        } ?: return
+        ChapterProgressStore.enqueueSave(snapshot)
     }
 
-    /** [saveRead] 的 suspend 核心, 按快照落库 (供退出时"先落库再上传"复用)。 */
+    /** [saveRead] 的 suspend 核心, 按快照等待落库完成 (供退出时"先落库再上传"复用)。 */
     private suspend fun saveReadAwait(snapshot: ChapterProgressSnapshot) {
-        if (staleProgressChapterUrl != null) return
-        runCatching {
-            ChapterProgressStore.save(snapshot)
-        }.onFailure {
-            AppLog.put("保存漫画阅读进度信息出错\n$it", it)
+        try {
+            ChapterProgressStore.saveAwait(snapshot)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.put("保存漫画阅读进度信息出错\n$e", e)
         }
+        withContext(mainDispatcher) { publishAcceptedBookRef() }
     }
 
     /** 进入活跃期 (对照 app 端 ReadMangaActivity.onResume): 开始阅读计时。 */
@@ -1398,9 +1621,11 @@ class MangaReaderViewModelShared(
     fun onLeave() {
         ReadTimeRecorder.end(ReadTimeRecorder.Source.MANGA)
         // 书/章/位置在调用时固定: 退出期间换书(或被新初始化接管)也不会把旧进度写到新书上
-        val snapshot = takeProgressSnapshot()
-        if (snapshot != null && !snapshot.book.isNotShelf) {
-            snapshot.chapter?.let { _durChapter.value = it }
+        val snapshot = takeProgressSnapshot(forHandoff = true)?.takeIf { !it.book.isNotShelf }?.also { snap ->
+            snap.chapter?.let { _durChapter.value = it }
+        }
+        if (snapshot != null) {
+            val syncBookProgressPlus = config.syncBookProgressPlus
             progressSyncScope.launch {
                 saveReadAwait(snapshot)
                 // 通知书架刷新: 落库后 books 表 durChapterTime 已更新,
@@ -1409,7 +1634,7 @@ class MangaReaderViewModelShared(
                 postEvent(EventBus.UP_BOOKSHELF, snapshot.book.bookUrl)
                 // 原版 onPause: syncBookProgressPlus → syncProgress() 三路比对 (云端较新则不上传,
                 // 避免旧进度覆盖云端); 未开启 → 无条件上传
-                if (config.syncBookProgressPlus) {
+                if (syncBookProgressPlus) {
                     syncProgressOnLeave(snapshot.book)
                 } else {
                     uploadProgressAwait(snapshot.book.bookUrl)
@@ -1436,11 +1661,12 @@ class MangaReaderViewModelShared(
      * [confirmSyncProgress] / [dismissSyncProgress] 收尾。
      */
     private fun pullCloudProgress(book: Book) {
-        // 入场云拉取跟当前书子树: 换书即取消, 旧书云结果不得弹到新书上
+        if (!config.syncBookProgressPlus || book.isNotShelf) return
+        // 入场云拉取跟当前书子树并在 IO 执行: 换书即取消, 旧书云结果不得弹到新书上
         ChapterProgressStore.pullCloud(
             scope = contentScope,
             book = book,
-            enabled = config.syncBookProgressPlus,
+            enabled = true,
             onNewProgress = { ReadBookEvents.postConfirmNewProgress(it) },
         )
     }
@@ -1467,80 +1693,78 @@ class MangaReaderViewModelShared(
     }
 
     /**
-     * 联网下载章节正文 (对应 app 端 ReadMangaViewModel.downloadNetworkContent + download)。
+     * 拉取并接纳一章正文: 全程挂起在调用方任务里, 取消原样向上传播。
      *
-     * 使用 shared [Coroutine.async] (LAZY + semaphore) 编排, 与 app 端一致;
-     * 成功 → saveImages + contentLoadFinish; 失败 → 累计失败次数 + contentLoadFinish(null);
-     * 取消 → contentLoadFinish(null, canceled=true)。
+     * 装载标记由调用方任务的结束收尾 (不再有独立租约): 下载与结果处理都在同一任务内完成,
+     * 任务活着就代表这章还在装载, 不存在"启动任务已结束、回调却拿不到释放资格"的缺口。
      */
-    private fun download(
-        scope: CoroutineScope,
+    private suspend fun download(
         chapter: BookChapter,
         semaphore: Semaphore? = null,
         book: Book,
         source: BookSource?,
         generation: Int,
-        lease: ChapterLoadingGuard.LoadLease,
         preDownloader: ChapterPreDownloader,
     ) {
-        if (source != null) {
-            try {
-                downloadNetworkContent(source, scope, chapter, book, semaphore, success = { content ->
-                    // 计数与结果都归本次发起时捕获的实例, 旧轮次不污染换代后的新实例
-                    preDownloader.markDownloaded(chapter.index)
-                    contentLoadFinish(chapter, content, book, source, generation, lease)
-                }, error = {
-                    preDownloader.markFailed(chapter.index)
-                    contentLoadFinish(chapter, null, book, source, generation, lease)
-                }, cancel = {
-                    contentLoadFinish(chapter, null, canceled = true, book = book, source = source, generation = generation, lease = lease)
-                })
-            } catch (e: Throwable) {
-                // 启动即失败时没有任何回调接手, 本任务自己归还租约
-                lease.release()
-                throw e
-            }
-        } else {
-            // contentLoadFinish 是 suspend, download 非 suspend, 借 scope 启动
-            scope.launch {
-                contentLoadFinish(
-                    chapter, null, book = book, source = source, generation = generation,
-                    lease = lease, errorMsg = "加载内容失败 没有书源",
-                )
-            }
+        if (source == null) {
+            contentLoadFinish(
+                chapter, null, book = book, source = null, generation = generation,
+                errorMsg = "加载内容失败 没有书源",
+            )
+            return
         }
+        val result = downloadNetworkContent(source, chapter, book, semaphore)
+        result.fold(
+            onSuccess = { content ->
+                withContext(mainDispatcher) {
+                    if (isSameLaunchOrigin(book, source, generation)) {
+                        preDownloader.markDownloaded(chapter.index)
+                    }
+                }
+                contentLoadFinish(chapter, content, book, source, generation)
+            },
+            onFailure = {
+                withContext(mainDispatcher) {
+                    if (isSameLaunchOrigin(book, source, generation)) {
+                        preDownloader.markFailed(chapter.index)
+                    }
+                }
+                contentLoadFinish(chapter, null, book, source, generation)
+            },
+        )
     }
 
     /**
      * 联网拉取正文 (对应 app 端 ReadMangaViewModel.downloadNetworkContent)。
      *
-     * 用 [Coroutine.async] (LAZY + semaphore) 包装 [WebBook.getContentAwait],
-     * onSuccess/onError/onCancel 回调与 app 端一致。
+     * 在 [IoDispatcher] 执行 [WebBook.getContentAwait], 受 [Semaphore] 限流;
+     * 网络失败转为 Result 失败通道, 取消原样传播。
      */
-    private fun downloadNetworkContent(
+    private suspend fun downloadNetworkContent(
         bookSource: BookSource,
-        scope: CoroutineScope,
         chapter: BookChapter,
         book: Book,
         semaphore: Semaphore?,
-        success: suspend (String) -> Unit = {},
-        error: suspend () -> Unit = {},
-        cancel: suspend () -> Unit = {},
-    ) {
-        val nextChapterUrl = _chapterList.value.getOrNull(chapter.index + 1)?.url
-        Coroutine.async(
-            scope,
-            start = CoroutineStart.LAZY,
-            semaphore = semaphore
-        ) {
-            WebBook.getContentAwait(bookSource, book, chapter, nextChapterUrl)
-        }.onSuccess { content ->
-            success.invoke(content)
-        }.onError {
-            error.invoke()
-        }.onCancel {
-            cancel.invoke()
-        }.start()
+    ): Result<String> {
+        val nextChapterUrl = withContext(mainDispatcher) {
+            _chapterList.value.getOrNull(chapter.index + 1)?.url
+        }
+        return withContext(IoDispatcher) {
+            try {
+                val content = if (semaphore == null) {
+                    WebBook.getContentAwait(bookSource, book, chapter, nextChapterUrl)
+                } else {
+                    semaphore.withPermit {
+                        WebBook.getContentAwait(bookSource, book, chapter, nextChapterUrl)
+                    }
+                }
+                Result.success(content)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Result.failure(e)
+            }
+        }
     }
 
     /**
@@ -1551,6 +1775,7 @@ class MangaReaderViewModelShared(
      * renderState.preloadCount), 不控制本方法。
      */
     fun preDownload() {
+        if (targetChapterUrl != null && targetLoadIndex() == null) return
         preDownloader.preDownload()
     }
 
@@ -1565,57 +1790,24 @@ class MangaReaderViewModelShared(
     }
 
     /**
-     * 同步目录 (实现已收敛至 [ChapterTocUpdater], 四模式共用一份)。
+     * 目录自动更新 (仅向 Session 发请求; 目录结果由 state 订阅一次接纳)。
      *
-     * 拉取最新章节列表, 若章节增多则更新 DB + 刷新 _chapterList + 加载下一章。
-     * force=false 时受 canUpdate / 章节余量 / lastCheckTime 限制。
+     * force=false 时 Session 负责 canUpdate / 剩余章数 / 600s 节流; 失败只在当前
+     * 内容仍有效时发布可见错误。
      */
     fun upToc(force: Boolean = false) {
-        val book = _book.value ?: return
-        val updater = tocUpdater
-        val requestSeq = tocRequestSeq.value
-        updater.upToc(
-            book = book,
-            bookSource = _bookSource.value,
-            chapterSize = chapterSize,
-            durChapterIndex = _durChapterIndex.value,
-            force = force,
-            activeProgress = activeProgressFor(book, updater, requestSeq),
-            requestOwner = {
-                tocUpdater === updater && tocRequestSeq.value == requestSeq &&
-                    contentScope.isActive && _book.value?.bookUrl == book.bookUrl
-            },
-            activeGate = { progressWriteGate },
-        )
-    }
-
-    /**
-     * 章节列表更新后的处理 (对应 app 端 ReadMangaViewModel.onChapterListUpdated)。
-     *
-     * 同名同作者时刷新 curBook, 收敛越界的 durChapterIndex, 可选触发 loadContent。
-     */
-    fun onChapterListUpdated(newBook: Book, loadContent: Boolean = true) {
-        val shouldLoad = progressWriteGate.withStateBlocking {
-            onChapterListUpdatedLocked(newBook, loadContent)
-        }
-        if (shouldLoad) loadContent()
-    }
-
-    /** 调用方已持 owner 门禁时使用; 返回是否需要由调用方在解锁后补载。 */
-    private fun onChapterListUpdatedLocked(newBook: Book, loadContent: Boolean): Boolean {
-        if (newBook.isSameNameAuthor(_book.value)) {
-            _book.value = newBook
-            // chapterSize/simulatedChapterSize 是派生属性, upToc 刚写完 _chapterList 就已生效,
-            // 不再需要 (也不能) 在此写快照 —— 旧代码把赋值门在 `chapterSize == 0 || loadContent`
-            // 里, upToc 追加新章时 loadContent=false, 上界就停在旧值 (目录里看得见、点了没反应)
-            if (simulatedChapterSize > 0 && _durChapterIndex.value > simulatedChapterSize - 1) {
-                _durChapterIndex.value = simulatedChapterSize - 1
+        val s = session ?: return
+        val key = engineKey ?: return
+        if (acceptedKey != key || s !== session) return
+        val index = targetLoadIndex() ?: return
+        s.autoUpdateToc(index, force) { error ->
+            AppLog.put("目录更新失败\n${error.message}", error)
+            scope.launch(mainDispatcher) {
+                if (acceptedKey == key && engineKey == key && session === s) {
+                    _loadState.value = ChapterLoadState.Error("目录加载失败")
+                }
             }
-            // curMangaChapter 为空 = 当前什么都没显示 (对应旧代码 chapterSize == 0 的强制加载分支);
-            // 已 detach 的旧会话只更新目录, 不自动装载（保留旧页/不按新目录跳章）
-            return staleProgressChapterUrl == null && (loadContent || curMangaChapter == null)
         }
-        return false
     }
 
     /**
@@ -1628,32 +1820,24 @@ class MangaReaderViewModelShared(
      * @return true = 进度已被接受; false = 章号越界或位置未变, 调用方不得据此发定位请求
      */
     fun setProgress(progress: BookProgress): Boolean {
-        if (progress.durChapterIndex in 0 until chapterSize &&
-            (_durChapterIndex.value != progress.durChapterIndex ||
-                _durChapterPos.value != progress.durChapterPos)
-        ) {
-            _loadState.value = ChapterLoadState.Loading
-            if (progress.durChapterIndex == _durChapterIndex.value) {
-                progressWriteGate.withStateBlocking {
-                    // 云进度确认接管阅读位置: 位置确实变化才走到这里, 同段失权在飞 TOC
-                    tocRequestGeneration = null
-                    _durChapterPos.value = progress.durChapterPos
-                }
-                upContent()
-            } else {
-                progressWriteGate.withStateBlocking {
-                    // 云进度确认跨章是语义章选择: 实际切换时在同一门禁段使在飞 TOC 失权
-                    tocRequestGeneration = null
-                    _durChapterIndex.value = progress.durChapterIndex
-                    activeChapterUrl = null
-                    _durChapterPos.value = progress.durChapterPos
-                }
-                loadContent()
-            }
-            saveRead()
-            return true
+        if (progress.durChapterIndex !in 0 until chapterSize ||
+            (_durChapterIndex.value == progress.durChapterIndex &&
+                _durChapterPos.value == progress.durChapterPos)
+        ) return false
+        if (targetChapterUrl != null && targetLoadIndex() == null) return false
+        _loadState.value = ChapterLoadState.Loading
+        if (progress.durChapterIndex == _durChapterIndex.value) {
+            _durChapterPos.value = progress.durChapterPos
+            upContent()
+        } else {
+            _durChapterIndex.value = progress.durChapterIndex
+            activeChapterUrl = null
+            targetChapterUrl = _chapterList.value.getOrNull(progress.durChapterIndex)?.url
+            _durChapterPos.value = progress.durChapterPos
+            loadContent()
         }
-        return false
+        saveRead()
+        return true
     }
 
     /**
@@ -1663,30 +1847,25 @@ class MangaReaderViewModelShared(
      *
      * @return true = 已切到目标章 (调用方可按新章发定位请求); false = 章号越界被拒绝
      */
-    fun openChapter(index: Int, durChapterPos: Int = 0, expectedGeneration: Long? = null): Boolean {
-        var claimed = false
-        if (index in 0 until chapterSize) {
-            progressWriteGate.withStateBlocking {
-                if (expectedGeneration != null) {
-                    // post-commit 施加资格: 本请求仍是最新接纳才认领施加, 被更新选择
-                    // 取代则不写状态不清最新代次 (其提交接手施加)
-                    if (tocRequestGeneration != expectedGeneration) return@withStateBlocking
-                } else {
-                    // 页内选章是最新接纳者: 与提交事务同一门禁排序, 使在飞目录选章 handoff 请求失权
-                    tocRequestGeneration = null
-                }
-                activeChapterUrl = null
-                _loadState.value = ChapterLoadState.Loading
-                _durChapterIndex.value = index
-                _durChapterPos.value = durChapterPos * (if (durChapterPos < 0) -1 else 1)
-                claimed = true
-            }
-            if (!claimed) return false
-            saveRead()
-            loadContent()
-            return true
+    fun openChapter(index: Int, durChapterPos: Int = 0): Boolean =
+        openChapter(index, durChapterPos, expectedUrl = null)
+
+    private fun openChapter(index: Int, durChapterPos: Int, expectedUrl: String?): Boolean {
+        val actualIndex = if (expectedUrl != null) {
+            if (targetChapterUrl != expectedUrl) return false
+            targetLoadIndex() ?: return false
+        } else {
+            if (index !in _chapterList.value.indices) return false
+            index
         }
-        return false
+        activeChapterUrl = null
+        targetChapterUrl = _chapterList.value[actualIndex].url
+        _loadState.value = ChapterLoadState.Loading
+        _durChapterIndex.value = actualIndex
+        _durChapterPos.value = abs(durChapterPos)
+        saveRead()
+        loadContent()
+        return true
     }
 
     /**
@@ -1694,60 +1873,52 @@ class MangaReaderViewModelShared(
      *
      * 删除当前章缓存后重新加载。
      */
-    fun refreshContentDur(book: Book, onReloading: () -> Unit = {}) {
-        scope.launch {
-            runCatching {
-                resolveChapter(book, _durChapterIndex.value)
-                    ?.let { chapter ->
-                        BookStorageProviders.get().delContent(book, chapter)
-                        if (openChapter(_durChapterIndex.value, _durChapterPos.value)) {
-                            // 换代边界之后才回调: 定位请求必须在清空发布之后发出, 否则请求会在
-                            // 异步清空前的旧批次上被消费 (对照 initData 的 success 回调模式)
-                            onReloading()
-                        }
-                    }
+    fun refreshContentDur(book: Book, onReloading: () -> Unit) {
+        scope.launch(mainDispatcher) {
+            val targetUrl = targetChapterUrl ?: return@launch
+            val index = targetLoadIndex() ?: return@launch
+            val chapter = resolveChapter(book, index)
+                ?.takeIf { it.url == targetUrl }
+                ?: return@launch
+            withContext(IoDispatcher) { BookStorageProviders.get().delContent(book, chapter) }
+            if (openChapter(index, _durChapterPos.value, expectedUrl = targetUrl)) {
+                // 换代边界之后才回调: 定位请求必须在清空发布之后发出, 否则请求会在
+                // 异步清空前的旧批次上被消费 (对照 initData 的 success 回调模式)
+                onReloading()
             }
         }
     }
 
     /**
-     * 章节列表 + 书源就绪回调 (对应 app 端 ReadMangaViewModel.onSourceChanged)。
+     * 页内整书换源: 固定当前真实进度并交给 Session 完成迁移、事务、转绑与发布。
      *
-     * actual 平台薄壳在书源加载完成后调用本方法, 直接触发 initMangaData + loadContent
-     * (规避 StateFlow 异步时序, 与 app 端 initManga 同类修复)。
+     * 不再调用 changeSourceTo/自行落库; 换源成功后的实际引擎切换由 Session state
+     * 的 key 变化统一接续 (不重新拉取目录、不再迁移)。
      */
-    /**
-     * 页内换源/换书前退休旧任务子树并等其真正结束。
-     *
-     * 调用方必须在改库 (changeSourceTo) 之前调用: 旧目录更新器/预下载/装载任务到此已失去发布
-     * 资格且已终止, 迁移期间与之后都不会再写旧源结果; 之后发布新源目录/正文复用退休后新建的子树。
-     */
-    suspend fun retireContentTasksForSourceChange() {
-        retireBookContentTasks(retireTocSelection = true)?.join()
-    }
-
-    suspend fun onSourceChanged(book: Book, toc: List<BookChapter>, source: BookSource? = null) {
-        progressWriteGate.withState {
-            // 页内换源: 不同内容在新正文发布前不记为已生效
-            val requestContentKey = BookContentKey(book.bookUrl, book.origin)
-            if (publishedContentKey != requestContentKey) {
-                publishedContentKey = null
+    suspend fun changeSource(
+        source: BookSource,
+        newBook: Book,
+        toc: List<BookChapter>,
+    ) {
+        val s = session ?: return
+        // 换源提交前固定旧书身份: 成功后按它移交换源搜索会话归属, 失败/取消不调。
+        val oldBook = (_book.value ?: s.state.value.book).sessionCopy()
+        val snapshot = takeProgressSnapshot(forHandoff = true)
+        if (snapshot != null) {
+            withContext(NonCancellable) {
+                ChapterProgressStore.saveAwait(snapshot)
             }
-            staleProgressChapterUrl = null
-            staleProgressGeneration = -1
-            activeChapterUrl = null
-            if (source != null) _bookSource.value = source
-            _chapterList.value = toc
-            initMangaDataLocked(book)
         }
-        loadContent()
+        currentCoroutineContext().ensureActive()
+        val loaded = withContext(IoDispatcher) { s.changeSource(source, newBook, toc) }
+        onBookSourceChangeCommitted(oldBook, loaded.book)
     }
 
     /**
-     * 当前共享 owner 是否与期望一致 (只读: 仅读共享当前值, 不持锁/不递增 token/无 IO)。
+     * 当前共享 owner 是否与期望一致 (主线程调用; 不递增 token/无 IO)。
      * 供曳动定位 resolve 生效一刻校真实当前 owner, 也供中心事件入口整条丢弃迟到事件。
      */
-    fun matchesOwner(owner: ChapterMoveOwner): Boolean =
+    private fun matchesOwner(owner: ChapterMoveOwner): Boolean =
         owner.bookUrl == _book.value?.bookUrl &&
             owner.sourceUrl == _bookSource.value?.bookSourceUrl &&
             owner.generation == _generation.value &&
@@ -1755,32 +1926,26 @@ class MangaReaderViewModelShared(
 
     /**
      * 受 owner 保护的章内页位置提交 (中心页同步/拖动定位的最终写入口):
-     * 同锁内核验 owner (书址/源址含 null/装载代际/活动章) 与当前章真实图片数范围。
+     * 主线程核验 owner (书址/源址含 null/装载代际/活动章) 与当前章真实图片数范围。
      * 返回 true 即 owner 有效且页号范围有效 (位置未变也如此, 调用方可安全提交显示
-     * 状态与预下载); 仅位置真的变化才写入并换代 (使拍旧位置的旧票据失效,
-     * 防旧值覆盖新位置); owner 不符/页号越界返回 false 且零状态/token 副作用。
+     * 状态与预下载); 仅位置真的变化才写入并入队普通进度快照 (旧位置由落库前的活动章
+     * 复核拦截, 不靠版本号); owner 不符/页号越界返回 false 且零状态副作用。
      */
-    fun setDurChapterPos(pos: Int, owner: ChapterMoveOwner): Boolean =
-        progressWriteGate.withLockBlocking {
-            val ownerMatches = matchesOwner(owner)
-            val imageCount = curMangaChapter?.imageCount ?: 0
-            if (ownerMatches && pos in 0 until imageCount) {
-                if (pos != _durChapterPos.value) {
-                    _durChapterPos.value = pos
-                    progressWriteGate.markStateChangedLocked()
-                }
-                true
-            } else {
-                false
-            }
+    fun setDurChapterPos(pos: Int, owner: ChapterMoveOwner): Boolean {
+        val imageCount = curMangaChapter?.imageCount ?: 0
+        if (!matchesOwner(owner) || pos !in 0 until imageCount) return false
+        if (pos != _durChapterPos.value) {
+            _durChapterPos.value = pos
+            takeProgressSnapshot()?.let { ChapterProgressStore.enqueueSave(it) }
         }
+        return true
+    }
 
     /**
-     * 持锁核验 owner 是否与当前共享状态一致 (无状态/token 副作用):
+     * 主线程核验 owner 是否与当前共享状态一致 (无状态/token 副作用):
      * 无页位写入的中心事件 (章节标题/卷页) 触发预下载前的核验入口。
      */
-    fun isCurrentOwner(owner: ChapterMoveOwner): Boolean =
-        progressWriteGate.withLockBlocking { matchesOwner(owner) }
+    fun isCurrentOwner(owner: ChapterMoveOwner): Boolean = matchesOwner(owner)
 
     /**
      * VM 销毁时清理资源 (对应 app 端 ReadMangaViewModel.onCleared + Activity.onDestroy)。
@@ -1791,6 +1956,13 @@ class MangaReaderViewModelShared(
         // 对照原版 ReadMangaActivity.onDestroy: 立即结束阅读计时 (不等 end 的延迟结算)
         ReadTimeRecorder.endImmediately(ReadTimeRecorder.Source.MANGA)
         cancelPreDownloadTask()
+        // 退出前先固定一次当前真实进度; Session 绑定成对释放 (自动摘除活动章提供者)
+        saveRead()
+        session = null
+        sessionListenerOwner = null
+        sessionStateJob?.cancel()
+        sessionStateJob = null
+        BookSessionStore.release(sessionOwner)
     }
 
     /**
@@ -1805,37 +1977,42 @@ class MangaReaderViewModelShared(
         book: Book?,
         source: BookSource?,
     ): MangaChapter {
-        val list = imageExtractor.flowImages(chapter, content)
-            .distinctUntilChanged().mapIndexed { index, src ->
-                MangaPage(
-                    chapterIndex = chapter.index,
-                    chapterSize = chapterSize,
-                    mImageUrl = src,
-                    index = index,
-                    mChapterName = chapter.title
-                )
-            }.toList()
-
-        val imageCount = list.size
-
-        list.forEach {
-            it.imageCount = imageCount
+        val (size, hideTitle) = withContext(mainDispatcher) {
+            chapterSize to config.hideMangaTitle
         }
+        return withContext(Dispatchers.Default) {
+            val list = imageExtractor.flowImages(chapter, content)
+                .distinctUntilChanged().mapIndexed { index, src ->
+                    MangaPage(
+                        chapterIndex = chapter.index,
+                        chapterSize = size,
+                        mImageUrl = src,
+                        index = index,
+                        mChapterName = chapter.title
+                    )
+                }.toList()
 
-        if (config.hideMangaTitle && imageCount > 0) {
-            return MangaChapter(chapter, list, imageCount, book, source)
+            val imageCount = list.size
+
+            list.forEach {
+                it.imageCount = imageCount
+            }
+
+            if (hideTitle && imageCount > 0) {
+                return@withContext MangaChapter(chapter, list, imageCount, book, source)
+            }
+
+            val pages = mutableListOf<BaseMangaPage>()
+
+            if (imageCount == 0 && chapter.isVolume) {
+                pages.add(ReaderLoading(chapter.index, -1, chapter.title, true))
+            } else {
+                pages.add(ReaderLoading(chapter.index, -1, "阅读 ${chapter.title}"))
+                pages.addAll(list)
+            }
+
+            MangaChapter(chapter, pages, imageCount, book, source)
         }
-
-        val pages = mutableListOf<BaseMangaPage>()
-
-        if (imageCount == 0 && chapter.isVolume) {
-            pages.add(ReaderLoading(chapter.index, -1, chapter.title, true))
-        } else {
-            pages.add(ReaderLoading(chapter.index, -1, "阅读 ${chapter.title}"))
-            pages.addAll(list)
-        }
-
-        return MangaChapter(chapter, pages, imageCount, book, source)
     }
 
     /**

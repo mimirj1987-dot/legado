@@ -167,7 +167,6 @@
     <string name="bookshelf_px_0">按閱讀時間</string>
     <string name="bookshelf_px_1">按更新時間</string>
     <string name="bookshelf_px_2">按書名</string>
-    <string name="bookshelf_px_3">手動排序</string>
     <string name="searchHistory">搜尋歷史</string>
     <string name="clear">清除</string>
     <string name="showLine">顯示分隔線</string>
@@ -200,6 +199,7 @@
     <string name="paragraph_size">段距</string>
     <string name="to_top">置頂</string>
     <string name="selection_to_top">置頂所選</string>
+    <string name="selection_unpin">取消置頂所選</string>
     <string name="to_bottom">置底</string>
     <string name="selection_to_bottom">置底所選</string>
     <string name="threads_num">目前執行緒數 %s</string>
@@ -314,6 +314,7 @@
     <string name="to">至</string>
     <string name="use_regex">使用正規表示式</string>
     <string name="text_indent">縮排</string>
+    <string name="text_indent_level">縮排%1$d</string>
     <string name="indent_0">無縮排</string>
     <string name="indent_1">一字元縮排</string>
     <string name="indent_2">二字元縮排</string>
@@ -645,6 +646,9 @@
     <string name="assists_key_config">輔助按鍵配置</string>
     <string name="sys_tts_config">系統tts設定</string>
     <string name="sys_tts_config_summary">打開系統tts設定介面</string>
+    <string name="system_voice">系統語音</string>
+    <string name="system_voice_default">跟隨系統預設</string>
+    <string name="system_voice_empty">找不到已安裝的語音，請在系統設定中下載語音套件。</string>
     <string name="all_bookmark">所有書籤</string>
     <string name="change_source_batch">批次換源</string>
     <string name="book_type_different">書籍類型不一樣</string>
@@ -922,9 +926,9 @@
     <string name="search_style_by_book">按書聚簇</string>
     <string name="search_style_by_source">按源分類</string>
     <string name="home">首頁</string>
-    <string name="home_add_section">新增組件</string>
-    <string name="home_edit_section">編輯組件</string>
-    <string name="home_section_title">組件標題</string>
+    <string name="home_add_section">添加欄目</string>
+    <string name="home_edit_section">編輯欄目</string>
+    <string name="home_section_title">欄目標題</string>
     <string name="home_select_source">選擇書源</string>
     <string name="home_select_category">選擇分類</string>
     <string name="home_pick_favorite">從收藏中選取</string>
@@ -940,19 +944,18 @@
     <string name="home_title_empty">標題不能為空</string>
     <string name="home_infinite_only_one">只能新增一個瀑布網格</string>
     <string name="home_source_invalid">書源無效</string>
-    <string name="home_manage">管理組件</string>
+    <string name="home_manage">欄目管理</string>
     <string name="home_cover_video">影片封面（16:9）</string>
-    <string name="home_tab_manage">管理分組</string>
     <string name="home_tab_add">新增分組</string>
     <string name="home_tab_edit">編輯分組</string>
     <string name="home_tab_title">分組名稱</string>
     <string name="home_tab_name_duplicate">分組名稱已存在</string>
-    <string name="home_tab_section_count">%1$d 個組件</string>
-    <string name="home_tab_empty">此分組無組件，點擊右上角+新增</string>
+    <string name="home_tab_section_count">%1$d 個欄目</string>
+    <string name="home_tab_empty">此分組無欄目，點擊右上角+新增</string>
     <string name="home_tab_delete_confirm">刪除分組「%1$s」？</string>
-    <string name="home_tab_delete_confirm_with_sections">分組「%1$s」包含%2$d個組件，將一併刪除</string>
-    <string name="home_manage_for_tab">管理「%1$s」組件</string>
-    <string name="home_manage_empty">此分組無組件，點擊右上角+新增</string>
+    <string name="home_tab_delete_confirm_with_sections">分組「%1$s」包含%2$d個欄目，將一併刪除</string>
+    <string name="home_manage_for_tab">管理「%1$s」欄目</string>
+    <string name="home_add_pick_explore">從書源發現分類中選取</string>
     <string-array name="book_type">
         <item>文字</item>
         <item>音訊</item>

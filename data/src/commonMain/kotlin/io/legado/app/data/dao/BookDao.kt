@@ -125,14 +125,11 @@ interface BookDao {
     @Query("SELECT * FROM books where type & ${BookType.text} > 0 ORDER BY durChapterTime DESC limit 1")
     suspend fun lastReadBook(): Book?
 
-    @Query("SELECT name, bookUrl FROM books")
+    @Query("SELECT name, bookUrl, origin, type FROM books")
     suspend fun allBookUrlsWithName(): List<BookFolder>
 
     @Query("SELECT COUNT(*) FROM books")
     suspend fun allBookCount(): Int
-
-    @Query("select min(`order`) from books")
-    suspend fun minOrder(): Int
 
     @Query("select exists(select 1 from books where bookUrl = :bookUrl)")
     suspend fun has(bookUrl: String): Boolean
@@ -164,10 +161,6 @@ interface BookDao {
      */
     @Query("update books set durChapterIndex = :index, durChapterPos = :pos where bookUrl = :bookUrl")
     suspend fun upDurChapter(bookUrl: String, index: Int, pos: Int)
-
-    /** 目录重扫后当前章按地址映射换了序号: 只 PATCH 序号, 标题随 [updateTocInfo] 一并写入。 */
-    @Query("update books set durChapterIndex = :index where bookUrl = :bookUrl")
-    suspend fun upDurChapterIndex(bookUrl: String, index: Int)
 
     /**
      * 仅 PATCH 进度字段, 避免阅读/播放界面退出时的整行 update 冲掉后台
@@ -213,10 +206,36 @@ interface BookDao {
     ): Int
 
     /**
+     * WebDAV 云端进度回写: 只 PATCH 同步进度与同步时间五列, 不覆盖
+     * pinned/分组/书籍元数据等并发字段; [origin] 与 [bookUrl] 一起核实命中的是同一来源行,
+     * 来源已变化(换源)时零写。
+     */
+    @Query(
+        """update books set
+            durChapterIndex = :index,
+            durChapterPos = :pos,
+            durChapterTitle = :title,
+            durChapterTime = :time,
+            syncTime = :syncTime
+            where bookUrl = :bookUrl and origin = :origin"""
+    )
+    suspend fun patchSyncedProgress(
+        bookUrl: String,
+        origin: String,
+        index: Int,
+        pos: Int,
+        title: String?,
+        time: Long,
+        syncTime: Long,
+    )
+
+    /**
      * WebDAV 上传进度成功后只落 syncTime
      */
-    @Query("update books set syncTime = :syncTime where bookUrl = :bookUrl")
-    suspend fun upSyncTime(bookUrl: String, syncTime: Long)
+    @Query("""update books set syncTime = :syncTime
+        where bookUrl = :bookUrl and origin = :origin and name = :name and author = :author
+        and syncTime < :syncTime""")
+    suspend fun upSyncTime(bookUrl: String, origin: String, name: String, author: String, syncTime: Long)
 
     /**
      * 仅 PATCH 阅读配置列 (readConfig); 阅读界面菜单改的是整场持有的内存副本 book.config,
@@ -225,12 +244,12 @@ interface BookDao {
     @Query("update books set readConfig = :readConfig where bookUrl = :bookUrl")
     suspend fun updateReadConfig(bookUrl: String, readConfig: Book.ReadConfig?)
 
-    /**
-     * 仅 PATCH 检查记录 (lastCheckTime + totalChapterNum); 缓存/更新流程持有长生命周期
-     * 快照且期间跑网络请求, 整行 update 会冲掉期间别处写入的字段.
-     */
-    @Query("update books set lastCheckTime = :lastCheckTime, totalChapterNum = :totalChapterNum where bookUrl = :bookUrl")
-    suspend fun updateLastCheckTime(bookUrl: String, lastCheckTime: Long, totalChapterNum: Int)
+    /** 缓存补载失败只记原书的空目录，补详情失败时保留最新章节数。 */
+    @Query("""update books set lastCheckTime = :lastCheckTime,
+        totalChapterNum = case when :clearCount and totalChapterNum > 0 then 0 else totalChapterNum end
+        where bookUrl = :bookUrl and origin = :origin
+        and not exists(select 1 from chapters where bookUrl = :bookUrl)""")
+    suspend fun updateLastCheckTime(bookUrl: String, origin: String, lastCheckTime: Long, clearCount: Boolean)
 
     /**
      * 仅 PATCH 目录相关列; 目录刷新 (getChapterListAwait) 改的是内存快照 book,
@@ -256,23 +275,32 @@ interface BookDao {
         durChapterTitle: String?
     )
 
-    /**
-     * 仅 PATCH 排序列; 书架管理拖拽排序持有的是长生命周期内存副本,
-     * 整行 update 会把副本里的旧元数据写回去.
-     */
-    @Query("update books set `order` = :order where bookUrl = :bookUrl")
-    suspend fun upOrder(bookUrl: String, order: Int)
+    @Query("update books set pinned = :pinned where bookUrl = :bookUrl")
+    suspend fun upPinned(bookUrl: String, pinned: Boolean)
 
     @Query("update books set `group` = `group` - :group where `group` & :group > 0")
     suspend fun removeGroup(group: Long)
 
     @Query("delete from books where type & ${BookType.notShelf} > 0")
     suspend fun deleteNotShelfBook()
+
+    @Query("delete from books where bookUrl in (:urls)")
+    suspend fun deleteIn(urls: List<String>)
+
+    /** 按 bookUrl 删除书籍 (分块避免 SQLite 变量数上限)。 */
+    suspend fun deleteByBookUrls(bookUrls: List<String>) {
+        // 用 for 循环替代 chunked { lambda }, 因为 chunked 的 lambda 非 suspend
+        for (chunk in bookUrls.chunked(900)) {
+            deleteIn(chunk)
+        }
+    }
 }
 
 data class BookFolder(
     val name: String,
-    val bookUrl: String
+    val bookUrl: String,
+    val origin: String,
+    val type: Int,
 )
 
 data class ShelfBookKey(

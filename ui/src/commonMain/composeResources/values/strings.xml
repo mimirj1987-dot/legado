@@ -88,6 +88,10 @@
     <string name="speak_engine">Speak Engine</string>
     <string name="sys_tts_config">System tts Settings</string>
     <string name="sys_tts_config_summary">Open the system tts settings interface</string>
+    <string name="cannot_open_system_tts_settings">Unable to open system TTS settings</string>
+    <string name="system_voice">System voice</string>
+    <string name="system_voice_default">Follow system default</string>
+    <string name="system_voice_empty">No installed voices found. Download voices in system settings.</string>
     <string name="chapter_list">Chapters</string>
     <string name="bookmark">Bookmarks</string>
     <string name="export">Export</string>
@@ -178,6 +182,7 @@
     <string name="enable_selection">Enable selected</string>
     <string name="disable_selection">Disable selected</string>
     <string name="selection_to_top">Selection To Top</string>
+    <string name="selection_unpin">Unpin Selected</string>
     <string name="selection_to_bottom">Selection To Bottom</string>
     <string name="export_selection">Export selected</string>
     <string name="book_info">Book information</string>
@@ -336,11 +341,29 @@
     <string name="auto_check_new_backup_t">Auto check for new backup</string>
     <string name="only_latest_backup_s">Local backup keeps only the latest backup file</string>
     <string name="only_latest_backup_t">Keep only the latest backup</string>
+    <string name="webdav_max_backup_count_t">Backups to keep</string>
+    <string name="webdav_max_backup_count_keep">Keep %1$d backups</string>
     <string name="restore">Restore</string>
     <string name="restore_ignore">Bypass list</string>
     <string name="restore_ignore_summary">Ignore some contents while restoring</string>
+    <string name="backup_content">Backup contents</string>
+    <string name="backup_content_all">All</string>
+    <string name="backup_content_selected">%1$d/%2$d selected</string>
+    <string name="backup_category_bookshelf">Bookshelf and groups</string>
+    <string name="backup_category_bookmark">Bookmarks and highlights</string>
+    <string name="backup_category_read_record">Reading records</string>
+    <string name="backup_category_book_source">Book sources</string>
+    <string name="backup_category_rules">Replacement and auxiliary rules</string>
+    <string name="backup_category_search_history">Search history</string>
+    <string name="backup_category_settings">App and reading settings</string>
+    <string name="backup_category_images">Background and cover images</string>
     <string name="restore_summary">Restore from WebDAV first, Restore form the local backup on long click</string>
     <string name="select_restore_file">Select restore file</string>
+    <string name="restore_mode_title">Restore mode</string>
+    <string name="restore_mode_merge">Merge restore</string>
+    <string name="restore_mode_merge_summary">Merge backup data and keep items that exist only on this device</string>
+    <string name="restore_mode_overwrite">Overwrite restore (delete local extras)</string>
+    <string name="restore_mode_overwrite_summary">Overwrite matching items with the backup and delete online books, WebDav file books, groups and rules that exist locally but not in the backup (pure local books are kept)</string>
     <string name="set_local_password">Setting the local password</string>
     <string name="set_local_password_summary">The local password is used to encrypt and decrypt the sensitive information of the backup, if you need to synchronize between different devices, the local password should be the same.</string>
     <string name="web_dav_account">WebDav account</string>
@@ -448,7 +471,6 @@
     <string name="bookshelf_px_0">By recent list</string>
     <string name="bookshelf_px_1">By update time</string>
     <string name="bookshelf_px_2">By book title</string>
-    <string name="bookshelf_px_3">By sort manually</string>
     <string name="bookshelf_px_4">Comprehensive</string>
     <string name="bookshelf_px_5">Sort by author</string>
     <string name="theme_list">Theme list</string>
@@ -518,7 +540,6 @@
     <string name="home_manage">Manage sections</string>
     <string name="home_more">More</string>
     <string name="home_tab_empty">No sections in this group, tap + in upper right to add</string>
-    <string name="home_tab_manage">Manage groups</string>
     <string name="my">Me</string>
     <string name="language">Language</string>
     <string name="add_to_text_context_menu_s">Long tap to display Legado·Search in the operation menu</string>
@@ -531,6 +552,8 @@
     <string name="sync_book_progress_t">Synchronous reading progress</string>
     <string name="sync_book_progress_plus_s">Sync cloud progress when re-entering the page (screen off, returning from background, etc.) or when the network becomes available. You will be prompted before syncing new progress.</string>
     <string name="sync_book_progress_plus_t">Sync Enhancement</string>
+    <string name="sync_webdav_books_t">Sync cloud books</string>
+    <string name="sync_webdav_books_s">Automatically import books from the WebDav books folder on startup</string>
     <string name="upload_to_remote">Upload</string>
     <string name="sort_by_size">Sort by size</string>
     <string name="sort_by_time">Sort by time</string>
@@ -776,7 +799,6 @@
     <string name="book_sort_reading_time">By reading time</string>
     <string name="book_sort_update_time">By update time</string>
     <string name="book_sort_name">By name</string>
-    <string name="book_sort_manual">Manual</string>
     <string name="book_sort_comprehensive">Comprehensive</string>
     <string name="book_sort_author">By author</string>
     <string name="txt_toc_rule_edit_name">Name</string>
@@ -1094,7 +1116,7 @@
     <string name="home_tab_delete_confirm">Delete group "%1$s"?</string>
     <string name="home_tab_delete_confirm_with_sections">Group "%1$s" contains %2$d sections, all will be deleted</string>
     <string name="home_manage_for_tab">Manage "%1$s" sections</string>
-    <string name="home_manage_empty">No sections in this group, tap + in upper right to add</string>
+    <string name="home_add_pick_explore">Choose from source explore categories</string>
     <string name="load_default_http_tts_failed">Failed to load default HttpTTS\n%1$s</string>
     <string name="webdav_sync_progress_failed">Failed to sync reading progress to WebDav\n%1$s</string>
     <string name="force_refresh_busy">Refreshing in progress, please wait</string>
@@ -1344,6 +1366,7 @@
     <string name="text_font">Font</string>
     <string name="text_font_weight_converter">Text font weight switching</string>
     <string name="text_indent">Indent</string>
+    <string name="text_indent_level">Indent %1$d</string>
     <string name="text_letter_spacing">Word spacing</string>
     <string name="text_underline">Text underline</string>
     <string name="threads_num">Current threads %s</string>
@@ -1690,7 +1713,6 @@
         <item>By recent list</item>
         <item>By update time</item>
         <item>By book title</item>
-        <item>By sort manually</item>
         <item>Comprehensive</item>
         <item>Sort by author</item>
     </string-array>

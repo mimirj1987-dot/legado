@@ -10,6 +10,9 @@ import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
 import android.os.Build
+import com.google.android.gms.net.CronetProviderInstaller
+import com.google.android.gms.tasks.Tasks
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import io.legado.app.base.AppContextWrapper
 import io.legado.app.constant.AppConst
@@ -59,6 +62,7 @@ import io.legado.app.help.file.registerAndroidAppFilesDir
 import io.legado.app.help.file.registerAndroidFileDownloader
 import io.legado.app.help.http.Cronet
 import io.legado.app.help.http.ObsoleteUrlFactory
+import io.legado.app.help.http.OkHttpClientProviders
 import io.legado.app.help.http.okHttpClient
 import io.legado.app.help.http.registerAndroidBackstageWebView
 import io.legado.app.help.http.registerAndroidCookieStoreProvider
@@ -86,7 +90,6 @@ import io.legado.app.model.BookCoverShared
 import io.legado.app.model.CacheBook
 import io.legado.app.model.fileBook.registerAndroidAuthorizedFileBookAccessor
 import io.legado.app.model.fileBook.registerAndroidFileBookProviders
-import io.legado.app.model.fileBook.registerEpubApplicationContext
 import io.legado.app.model.manga.JvmMangaPluginImageFetcher
 import io.legado.app.model.registerAndroidAudioPlayProviders
 import io.legado.app.model.registerAndroidReadBookPlatform
@@ -127,6 +130,7 @@ import io.legado.app.web.utils.registerAndroidWebStrings
 import io.legado.app.web.utils.registerComposeWebAssetSource
 import kotlinx.coroutines.launch
 import java.net.URL
+import java.util.concurrent.TimeUnit
 
 class App : Application() {
 
@@ -169,10 +173,6 @@ class App : Application() {
         }
         // 注册 commonMain 的 Toasters actual (AndroidToaster), 供下沉业务调用 Toasters.get().toast()
         registerAndroidToaster(this)
-        // 注册 EpubFile androidMain 的 ApplicationContext, 供 LocalEpubResource android actual
-        // 打开 content scheme 本地书籍 (contentResolver.openFileDescriptor); 未注册时
-        // content scheme 路径返回 null (PFD 获取失败, EpubFile 记录错误日志)
-        registerEpubApplicationContext(this)
         registerAndroidAppFilesDir(instance)
         CompatPacks.register(AndroidCompatPackPlatform(this))
         // 注册真实屏幕尺寸 context (含状态栏的全屏, 供壁纸/启动图烘焙取全屏比例; 与内容区
@@ -225,9 +225,9 @@ class App : Application() {
         // 注册 AppUpdateEnvironment (平台/版本号/渠道/ABI), 供 shared AppUpdateManager 检查更新;
         // 关于页入口以 AppUpdateManager.isAvailable() 为 gate, 不注册就不显示"检查更新"
         registerAndroidAppUpdate()
-        // 注册 CronetProvider (桥接 app 端 Cronet object 与 AppConfig.isCronet);
+        // 注册 CronetProvider (桥接 app 端 Cronet object; 开关由拦截器入口按请求读取);
         // 须在 registerAndroidWebBookProviders 之前 (OkHttpClientProviders 注册后,
-        // shared okHttpClient 首次 lazy 初始化会读 CronetProviders.get())
+        // shared okHttpClient 首次创建会读 CronetProviders.get())
         registerAndroidCronetProvider()
         // 注册 CookieStoreProvider, 让 shared 端业务层能跨平台调用 app 端 CookieStore/CookieManager;
         // 须同步注册 (放后台协程会被同批并行块中的网络请求抢先消费,
@@ -283,7 +283,7 @@ class App : Application() {
         // 须在任何 WebServerManager.start()/stop() 之前注册 (用户触发 Web 服务开关时)
         registerAndroidWebServerPlatform { WebService.serve() }
         registerComposeWebAssetSource()
-        registerAndroidWebStrings(androidAppString("cannot_empty"))
+        registerAndroidWebStrings { androidAppString("cannot_empty") }
         // 注册 AudioPlay 平台 provider (commonMain AudioPlayShared 调用
         // AudioPlayCommanders 派发 Service 命令,
         // 须在 registerAndroidWebBookProviders 之后, 因 AudioPlayShared 依赖 AppDbProviders)
@@ -341,7 +341,7 @@ class App : Application() {
         registerActivityLifecycleCallbacks(LifecycleHelp)
         defaultSharedPreferences.registerOnSharedPreferenceChangeListener(AppConfig)
         // jsoup-compat 复用宿主共享 OkHttpClient,继承 CookieJar/限流/Cronet 拦截器
-        org.jsoup.Jsoup.clientFactory = { okHttpClient }
+        org.jsoup.Jsoup.clientFactory = { OkHttpClientProviders.get().okHttpClient }
         Coroutine.async {
             LogUtils.init(this@App)
             LogUtils.d("App", "onCreate")
@@ -361,16 +361,20 @@ class App : Application() {
             DispatchersMonitor.init()
         }
         Coroutine.async {
-            if (AppConfig.isCronet) {
-                Cronet.preDownload(null)
-                // 尝试初始化 GMS Cronet Provider
-                runCatching {
-                    val installer =
-                        Class.forName("com.google.android.gms.net.CronetProviderInstaller")
-                    installer.getMethod("installWithSharedLibrary", Context::class.java)
-                        .invoke(null, this@App)
-                }.onFailure {
-                    LogUtils.d("App", "GMS Cronet not available: ${it.message}")
+            launch {
+                if (AppConfig.isCronet) {
+                    // 先等 GMS Provider 安装结果再 preDownload, 避免外部引擎未就绪就锁死初始化结果
+                    try {
+                        val task = CronetProviderInstaller.installProvider(this@App)
+                        Tasks.await(task, 10L, TimeUnit.SECONDS)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    } catch (e: Throwable) {
+                        LogUtils.d("App", "GMS Cronet not available: ${e.message}")
+                    }
+                    Cronet.preDownload(null)
                 }
             }
             // 注册 CookieStoreProvider / CookieJarBridge 已上移 onCreate 同步段 (见前文)
@@ -515,10 +519,12 @@ class App : Application() {
 
     private fun initQuickJs() {
         // 触发 JS 引擎初始化, 提前加载 native 动态库并预编译 bootstrap bytecode
-        runCatching {
+        try {
             JsEngines.get().createStandaloneScope().close()
-        }.onFailure {
-            LogUtils.d("App", "initQuickJs prewarm failed: ${it.message}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            LogUtils.d("App", "initQuickJs prewarm failed: ${e.message}")
         }
         // 原生崩溃捕获 (NDK/JNI 信号的 POSIX 信号): native 库已在上方加载完毕, 此刻装才安全。
         // 与 Java 异常捕获 (CrashHandler) 落同一日志目录, 两类日志靠文件名前缀区分

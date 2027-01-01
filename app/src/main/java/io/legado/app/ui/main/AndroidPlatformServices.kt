@@ -69,6 +69,7 @@ import io.legado.app.utils.displayName
 import io.legado.app.utils.find
 import io.legado.app.utils.getFile
 import io.legado.app.utils.hasPlayableScheme
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.list
 import io.legado.app.utils.openUrl
 import io.legado.app.utils.realScreenSize
@@ -168,12 +169,14 @@ private class AndroidFilePickerService(
             uris.mapNotNull { uri ->
                 // ACTION_OPEN_DOCUMENT 默认只给到进程结束的读权限, 不落常驻权限时重启后书文件读不开;
                 // 提供方拒绝时记日志 (该文件当次仍可导入, 只是重启后需重选)
-                runCatching {
+                try {
                     App.instance.contentResolver.takePersistableUriPermission(
                         uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
                     )
-                }.onFailure {
-                    AppLog.put("文件选择器未取得常驻读权限: $uri\n${it.localizedMessage}", it)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    AppLog.put("文件选择器未取得常驻读权限: $uri\n${e.localizedMessage}", e)
                 }
                 PickedFile(uri.toString(), fileNameOf(uri) ?: uri.toString())
             }
@@ -272,7 +275,7 @@ private class AndroidFilePickerService(
         val tempDir = File(App.instance.cacheDir, "file_picker")
         val file = File(path)
         if (file.parentFile?.absolutePath == tempDir.absolutePath) {
-            runCatching { file.delete() }
+            ignoreError { file.delete() }
         }
     }
 
@@ -308,7 +311,7 @@ private class AndroidFilePickerService(
     }
 
     // 选目录: OpenDocumentTree (对照 app 端 HandleFileDialog.selectDocTree),
-    // 选中后 takePersistableUriPermission 保证重启后仍可访问;
+    // 选中后 takePersistableUriPermission 保证重启后仍可访问, 持久授权失败即提示并返回 null (不登记);
     // SAF 权限按树 URI 授予、本身没有用途维度, 故选中后按 [usage] 登记用途, 供本地书文件访问校验
     override val supportsDirWrite: Boolean = true
 
@@ -322,17 +325,21 @@ private class AndroidFilePickerService(
     override suspend fun pickDirectory(usage: DirUsage): String? {
         val uri = withContext(Dispatchers.Main) { openDocumentTreePicker.launch(null) }
             ?: return null
-        withContext(Dispatchers.IO) {
+        return withContext(Dispatchers.IO) {
             val modeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
                 Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            runCatching {
+            try {
                 App.instance.contentResolver.takePersistableUriPermission(uri, modeFlags)
-            }.onFailure {
-                AppLog.put("AndroidFilePickerService.pickDirectory takePersistableUriPermission 失败: ${it.localizedMessage}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.put("AndroidFilePickerService.pickDirectory takePersistableUriPermission 失败: ${e.localizedMessage}", e)
+                activity.toastOnUi("无法保存目录的访问授权，请重新选择目录")
+                return@withContext null
             }
             AndroidDirAuthorizations.remember(uri.toString(), usage)
+            uri.toString()
         }
-        return uri.toString()
     }
 
     /** 提供方给的显示名 (查不到返回 null)。 */
@@ -423,8 +430,13 @@ private class AndroidShareService(
             activity.share(uri, mimeType)
         } else {
             // 纯路径走 FileProvider 转换 (对照 Context.share(File) 扩展)
-            kotlin.runCatching { activity.share(File(filePath), mimeType) }
-                .onFailure { AppLog.put("AndroidShareService.shareFile 失败: ${it.localizedMessage}") }
+            try {
+                activity.share(File(filePath), mimeType)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.put("AndroidShareService.shareFile 失败: ${e.localizedMessage}")
+            }
         }
     }
 }
@@ -632,7 +644,7 @@ private class AndroidMediaService : MediaService {
         stopMedia()
         val newPlayer = MediaPlayer()
         player = newPlayer
-        runCatching {
+        try {
             newPlayer.setOnPreparedListener { it.start() }
             newPlayer.setOnCompletionListener { completed ->
                 completed.release()
@@ -646,21 +658,28 @@ private class AndroidMediaService : MediaService {
             }
             newPlayer.setDataSource(App.instance, url.toUri(), headers)
             newPlayer.prepareAsync()
-        }.onFailure {
-            AppLog.put("AndroidMediaService.playMedia 失败: ${it.localizedMessage}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.put("AndroidMediaService.playMedia 失败: ${e.localizedMessage}")
             newPlayer.release()
             if (player === newPlayer) player = null
         }
     }
 
     override fun pauseMedia() {
-        runCatching { player?.takeIf { it.isPlaying }?.pause() }
-            .onFailure { AppLog.put("AndroidMediaService.pauseMedia 失败: ${it.localizedMessage}") }
+        try {
+            player?.takeIf { it.isPlaying }?.pause()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.put("AndroidMediaService.pauseMedia 失败: ${e.localizedMessage}")
+        }
     }
 
     override fun stopMedia() {
         player?.let { current ->
-            runCatching { current.stop() }
+            ignoreError { current.stop() }
             current.release()
         }
         player = null
@@ -669,7 +688,7 @@ private class AndroidMediaService : MediaService {
 
 private class AndroidNotificationService : NotificationService {
     override fun notify(id: Int, title: String, content: String) {
-        kotlin.runCatching {
+        try {
             val notification = NotificationCompat.Builder(App.instance, CHANNEL_ID_DEFAULT)
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setContentTitle(title)
@@ -677,8 +696,10 @@ private class AndroidNotificationService : NotificationService {
                 .setAutoCancel(true)
                 .build()
             notificationManager.notify(id, notification)
-        }.onFailure {
-            AppLog.put("AndroidNotificationService.notify 失败: ${it.localizedMessage}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.put("AndroidNotificationService.notify 失败: ${e.localizedMessage}")
         }
     }
 

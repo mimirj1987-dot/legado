@@ -32,6 +32,7 @@ import io.legado.app.ui.requestSceneOrientation
 import io.legado.app.utils.IosSecurityScopedStorage
 import io.legado.app.utils.canonicalizeUri
 import io.legado.app.utils.hasPlayableScheme
+import io.legado.app.utils.ignoreError
 import io.legado.app.ui.toLocalFilePath
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -541,8 +542,9 @@ class IosVideoPlayerController(
         val realHeaders = headers.filterKeys { key -> key != cookieJarHeader }
         if (url == loadedUrl && realHeaders == loadedHeaders) return
         // 起播语义由共享层随地址声明 ([autoPlay]): 装载新章节恒起播 (上一章的暂停不得被
-        // 新章继承); 手选清晰度保持用户当前暂停意图
-        val keepPlaying = screenModel.shared.autoPlay.value || loadedUrl == null || playWhenReady
+        // 新章继承); 手选清晰度保持用户当前暂停意图。接纳时只把意图落一次到
+        // [playWhenReady], 卸载旧媒体不清它; 异步副本完成时直接沿用期间用户可能改写的值。
+        playWhenReady = screenModel.shared.autoPlay.value || loadedUrl == null || playWhenReady
         loadedUrl = url
         loadedHeaders = realHeaders
         // 先卸上一件媒体 (保留 AVPlayer 本体: 渲染面绑的是实例引用, 换源不换实例可避开
@@ -552,7 +554,7 @@ class IosVideoPlayerController(
         // 卸载/换源/释放即配对关闭; 授权失效直接报错 (重试拿到的还是同一条失效授权)
         // 换到非本地源: 旧稳定副本不再使用, 立即回收
         if (!url.startsWith("file://", true)) {
-            stableCopyPath?.let { runCatching { FileSystem.SYSTEM.delete(it.toPath()) } }
+            stableCopyPath?.let { ignoreError { FileSystem.SYSTEM.delete(it.toPath()) } }
             stableCopyPath = null
         }
         // 沙盒外本地视频: 先用协调把内容复制成稳定副本, 播放期间不再依赖授权租约
@@ -571,16 +573,31 @@ class IosVideoPlayerController(
                 return
             }
         }
-        val nsUrl = NSURL.URLWithString(url.canonicalizeUri()) ?: run {
+        loadMedia(url, realHeaders)
+    }
+
+    /**
+     * 用实际交给 AVPlayer 的地址与已剔除伪头的有效请求头创建 item、挂观察器并起播。
+     *
+     * 沙盒外文件副本只把副本地址传到这里供 AVPlayer 读取；[loadedUrl]/[loadedHeaders]
+     * 始终保留共享层发布的原地址与有效请求头，[playbackPositionFor] 按原址核对归属。
+     * 是否起播直接读目前的 [playWhenReady] (副本复制期间可被暂停改写，不得在此重算覆盖)。
+     * 起播恢复点必须在注册观察器之前写入：缓存命中时 KVO 初始回调会同步 onReady。
+     */
+    private fun loadMedia(
+        address: String,
+        headers: Map<String, String>,
+    ) {
+        val nsUrl = NSURL.URLWithString(address.canonicalizeUri()) ?: run {
             handlePlayError("视频地址不可用")
             return
         }
         // 请求头经 AVURLAsset options 注入 (与 HttpTtsPlayer.ios.kt / IosMediaService 同一写法);
         // 无头时传 null → 与修复前的 `AVURLAsset(nsUrl, null)` 逐字一致, 零行为变化
-        val options: Map<Any?, Any?>? = if (realHeaders.isEmpty()) {
+        val options: Map<Any?, Any?>? = if (headers.isEmpty()) {
             null
         } else {
-            mapOf<Any?, Any?>(AV_URL_ASSET_HTTP_HEADER_FIELDS_KEY to realHeaders)
+            mapOf<Any?, Any?>(AV_URL_ASSET_HTTP_HEADER_FIELDS_KEY to headers)
         }
         val newItem = AVPlayerItem(asset = AVURLAsset(nsUrl, options))
         item = newItem
@@ -598,7 +615,7 @@ class IosVideoPlayerController(
         registerEndObserver(newItem)
         registerBufferingObserver(newItem)
         registerStatusObserver(newItem)
-        if (keepPlaying) startPlayback()
+        if (playWhenReady) startPlayback()
         publishPlayback()
     }
 
@@ -628,16 +645,18 @@ class IosVideoPlayerController(
                 // 新副本就绪后再删旧副本 (旧播放此时已卸载)
                 val previous = stableCopyPath
                 stableCopyPath = localPath
-                previous?.let { runCatching { FileSystem.SYSTEM.delete(it.toPath()) } }
-                loadUrl("file://$localPath", headers)
+                previous?.let { ignoreError { FileSystem.SYSTEM.delete(it.toPath()) } }
+                // 副本地址只交给 AVPlayer 读取; loadedUrl/loadedHeaders 仍是共享层原址与有效请求头。
+                // 是否起播由 loadMedia 直接读当前的 playWhenReady (复制期间的 pause 已落下)。
+                loadMedia("file://$localPath", headers)
             } catch (e: CancellationException) {
                 copiedPath?.takeIf { it != stableCopyPath }?.let {
-                    runCatching { FileSystem.SYSTEM.delete(it.toPath()) }
+                    ignoreError { FileSystem.SYSTEM.delete(it.toPath()) }
                 }
                 throw e
             } catch (e: Throwable) {
                 copiedPath?.takeIf { it != stableCopyPath }?.let {
-                    runCatching { FileSystem.SYSTEM.delete(it.toPath()) }
+                    ignoreError { FileSystem.SYSTEM.delete(it.toPath()) }
                 }
                 rejectUnsupportedAddress("无法读取视频文件: ${e.message ?: e}")
             }
@@ -665,6 +684,24 @@ class IosVideoPlayerController(
      */
     override val bufferedMs: Long
         get() = item?.maxLoadedTimeRangeEndMs() ?: 0L
+
+    /**
+     * 仅当当前装载仍是 [identity] 对应的媒体且 item 已到 ReadyToPlay 时给位置/时长。
+     * 守卫取本控制器真实的装载事实 ([loadedUrl]/[loadedHeaders]/[ready]), 不按 url 单点猜;
+     * 与本类 [loadUrl] 的装载去重守卫同一口径 (含伪头剔除)。
+     * [ready] 进入点 = AvPlayerItemStatusObserver.onReady, 退出点 = unloadMedia (stop/release/
+     * 换源/出错均经它) 与 onFailed。
+     */
+    override fun playbackPositionFor(identity: VideoPlaybackIdentity): Pair<Long, Long>? {
+        if (!ready || item == null || player == null) return null
+        if (identity.url != loadedUrl ||
+            identity.headers.filterKeys { it != cookieJarHeader } != loadedHeaders
+        ) return null
+        val position = positionMs
+        val duration = durationMs
+        if (position < 0L || duration < 0L) return null
+        return position to duration
+    }
 
     override fun playPause() {
         val pl = player ?: return
@@ -755,7 +792,7 @@ class IosVideoPlayerController(
         // 页面销毁: 连 AVPlayer 本体一起放掉 (stop 不放, 见 [unloadMedia] 注释)
         player = null
         // 稳定副本归本控制器所有: 播放器放掉后清理
-        stableCopyPath?.let { runCatching { FileSystem.SYSTEM.delete(it.toPath()) } }
+        stableCopyPath?.let { ignoreError { FileSystem.SYSTEM.delete(it.toPath()) } }
         stableCopyPath = null
         publishPlayback()
     }
@@ -925,7 +962,7 @@ class IosVideoPlayerController(
         }
     }
 
-    /** 卸载当前 item 与观察器 (不清 loadedUrl: 由调用方按语义决定; 也不销毁 AVPlayer 本体) */
+    /** 卸载当前 item 与观察器 (不清 loadedUrl / playWhenReady: 由调用方按语义决定; 也不销毁 AVPlayer 本体) */
     private fun unloadMedia() {
         statusObserver?.dispose()
         statusObserver = null

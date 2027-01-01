@@ -24,16 +24,17 @@ import io.legado.app.help.compat.CatVodPlaybackProviders
 import io.legado.app.help.compat.CatVodPlaybackSnapshot
 import io.legado.app.constant.AppLog
 import io.legado.app.data.AppDbProviders
-import io.legado.app.help.book.changeSourceTo
 import io.legado.app.help.book.isNotShelf
 import io.legado.app.help.config.AppConfigProviders
+import io.legado.app.model.session.sessionCopy
 import io.legado.app.ui.about.AppLogDialog
 import io.legado.app.ui.book.bookmark.BookmarkDialog
+import io.legado.app.ui.book.manage.UnshelvedBookExitDialog
+import io.legado.app.ui.book.manage.discardUnshelvedAndExit
+import io.legado.app.ui.book.manage.exitRoute
 import io.legado.app.ui.book.video.VideoPlayScreenModel
 import io.legado.app.ui.book.video.VideoPlayerHostContainer
 import io.legado.app.ui.book.video.VideoPlayerScreenContent
-import io.legado.app.ui.compose.component.AlertButton
-import io.legado.app.ui.compose.component.AppAlertDialog
 import io.legado.app.ui.compose.component.OverflowMenu
 import io.legado.app.ui.compose.platform.AppBackHandler
 import io.legado.app.ui.compose.platform.AppShortcutHandler
@@ -44,7 +45,6 @@ import io.legado.app.ui.compose.platform.rememberPainter
 import io.legado.app.ui.compose.theme.AppTheme
 import io.legado.app.ui.root.AppNavigator
 import io.legado.app.ui.root.AppRoute
-import io.legado.app.ui.root.BookRef
 import io.legado.app.ui.root.ImportStageDialog
 import io.legado.app.ui.root.PlatformCapabilityProviders
 import io.legado.app.ui.root.OnRouteLifecycle
@@ -53,17 +53,13 @@ import io.legado.app.ui.root.RouteResultPayload
 import io.legado.app.ui.root.RouteResults
 import io.legado.app.ui.root.ScreenModelStore
 import io.legado.app.ui.root.asBook
-import io.legado.app.ui.root.contentKey
 import io.legado.app.ui.root.toRouteRef
 import io.legado.app.utils.format
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import legado.ui.generated.resources.Res
-import legado.ui.generated.resources.add_to_bookshelf
 import legado.ui.generated.resources.bookmark_add
-import legado.ui.generated.resources.cancel
-import legado.ui.generated.resources.check_add_bookshelf
 import legado.ui.generated.resources.copy_play_url
 import legado.ui.generated.resources.edit_book_source
 import legado.ui.generated.resources.full_screen
@@ -72,7 +68,6 @@ import legado.ui.generated.resources.in_favorites
 import legado.ui.generated.resources.log
 import legado.ui.generated.resources.login
 import legado.ui.generated.resources.out_favorites
-import legado.ui.generated.resources.ok
 import legado.ui.generated.resources.refresh
 import legado.ui.generated.resources.review
 import legado.ui.generated.resources.set_book_variable
@@ -118,17 +113,31 @@ fun VideoPlayRoute(
     // 按完整播放目标接纳内容 (单页复用后同一模型换目标): 同一本书/同一媒体输入不重装,
     // 同书新章/位置走轻量定位, 另一书/来源变化/直投↔书/地址或请求头或 mime 变化走完整交接。
     // 键里不带 Book 对象: Book 是可变实体, 同一本书加载后字段会变 (会误触发重装)。
-    LaunchedEffect(
-        route.playTarget, route.chapterIndex, route.chapterPos,
-        route.tocChapterIndex, route.tocChapterPos,
-    ) {
+    suspend fun accept(r: AppRoute.VideoPlay) {
         screenModel.acceptRouteTarget(
-            target = route.playTarget,
-            chapterIndex = route.tocChapterIndex ?: route.chapterIndex,
-            chapterPos = route.tocChapterPos ?: route.chapterPos,
-            isSearchBook = route.book is BookRef.Search,
-            tocChapter = route.tocChapterIndex != null,
+            target = r.playTarget,
+            chapterIndex = r.chapterIndex,
+            chapterPos = r.chapterPos,
+            tocSelection = r.tocSelection,
         )
+    }
+    // 首次按自身参数执行; 之后每次复用导航都执行 (对照 onNewIntent), 参数相同的再次选择
+    // 不能因为值相等被丢掉
+    LaunchedEffect(Unit) {
+        // 已接纳过目标的模型 = 宿主重建 (配置变化等) 复用的同一实例: 路由快照里的定位
+        // 可能早已用过, 再执行一次会把用户后来切到的章拉回旧书签。新页面首帧没有目标,
+        // 仍按路由参数接纳; 真正的新请求由复用导航通道送达
+        if (!screenModel.hasAcceptedRouteTarget) accept(route)
+        navigator.newIntentsFor(entry.id).collect { intent ->
+            (intent as? AppRoute.VideoPlay)?.let { accept(it) }
+        }
+    }
+
+    // 冷恢复种子跟随当前已接纳书籍 (含换源等引擎内部转绑后的独立快照); 不产生新导航。
+    LaunchedEffect(entry.id) {
+        screenModel.acceptedBookRef.collect { ref ->
+            if (ref != null) navigator.updateBookRef(entry.id, ref)
+        }
     }
 
     // 计时 + 落库上传 (对照 app onResume/onPause; onCleared 兜底释放播放器)。
@@ -144,24 +153,18 @@ fun VideoPlayRoute(
     LaunchedEffect(Unit) {
         navigator.resultsFor(entry.id).collect { result ->
             when (result.key) {
-                RouteResults.TOC -> {
-                    // 目录/书签回传当前书章位并加载章节 (保留本页原有进度保存时点)
-                    (result.payload as? RouteResultPayload.Toc)?.let { toc ->
-                        // 本页目录/书签回传是用户显式章节选择: 与选集点击同源登记 carrier
-                        // 后走既有 loadChapter 注册 (接受即取消在飞 initJob); persistProgress=
-                        // false 避免覆盖刚写入的 durChapterPos, 负值 = 片尾编码原样保留
-                        screenModel.onRouteChapterSelected(toc.chapterIndex, toc.chapterPos)
-                    }
-                }
-
                 RouteResults.CHANGE_SOURCE -> {
                     // 换源回传新 source + book + toc: 迁移落库并冻结新源身份后按外部章节装载
                     (result.payload as? RouteResultPayload.ChangeSource)?.let { cs ->
                         scope.launch {
-                            screenModel.shared.curBook?.changeSourceTo(
-                                cs.book, cs.toc, !cs.book.isNotShelf
-                            )
-                            screenModel.onSourceChanged(cs.book, cs.source, cs.toc)
+                            try {
+                                screenModel.changeSource(cs.source, cs.book, cs.toc)
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Throwable) {
+                                AppLog.put("换源失败\n${e.message}", e)
+                                screenModel.shared.reportPlayError("换源失败: ${e.message}")
+                            }
                         }
                     }
                 }
@@ -175,16 +178,11 @@ fun VideoPlayRoute(
                 }
 
                 RouteResults.BOOK_INFO -> {
-                    // 书籍详情返回: 按回传 payload 分流 (对照原版 bookInfoResult 的 RESULT_DELETED
-                    // 分支, 也与 ReaderRoute / MangaReaderRoute 同口径)。
-                    // 上一版忽略 payload、改查 `bookDao.getBook(bookUrl) != null` 当“在架”判据:
-                    // 从搜索/发现打开的视频书 (BookRef.Search, 不入 books 表) 本就不在库,
-                    // 于是“点标题进详情 → 返回”会把视频页自己 pop 关掉。
+                    // 详情删除结果透传 (对照原版 bookInfoResult 的 RESULT_DELETED 分支,
+                    // 与 ReaderRoute / MangaReaderRoute 同口径); 普通返回的元数据由
+                    // acceptedBookRef 与 Session 观察统一同步。
                     if (result.payload is RouteResultPayload.Deleted) {
                         navigator.pop(RouteResultPayload.Deleted)
-                    } else {
-                        // 只同步新书名与在架状态: 重装源/切章/重置进度会把正在播的内容丢掉
-                        screenModel.onBookInfoReturned()
                     }
                 }
             }
@@ -206,15 +204,27 @@ fun VideoPlayRoute(
     // 未入架书退出确认复用阅读页同一套: 同一开关、同一组文案、同样的入架/退出动作。
     // 判定只有这一份: 标题栏返回钮与系统返回键/ESC/手势共用 (两套判定会漂移)
     var showAddToShelfConfirm by remember { mutableStateOf(false) }
+    var unshelvedExitBusy by remember { mutableStateOf(false) }
     val backAction: () -> Unit = {
-        val s = screenModel.state.value
-        when {
-            systemFullScreen -> screenModel.setSystemFullScreen(false)
-            s.isFullScreen -> screenModel.setFullScreen(false)
-            !s.isDirect && screenModel.shared.curBook?.isNotShelf == true &&
-                AppConfigProviders.get().showAddToShelfAlert -> showAddToShelfConfirm = true
+        if (!unshelvedExitBusy) {
+            val s = screenModel.state.value
+            val curBook = screenModel.shared.curBook
+            when {
+                systemFullScreen -> screenModel.setSystemFullScreen(false)
+                s.isFullScreen -> screenModel.setFullScreen(false)
+                !s.isDirect && curBook != null && curBook.isNotShelf ->
+                    if (AppConfigProviders.get().showAddToShelfAlert) {
+                        showAddToShelfConfirm = true
+                    } else {
+                        unshelvedExitBusy = true
+                        curBook.sessionCopy().discardUnshelvedAndExit(
+                            navigator = navigator,
+                            onFinished = { unshelvedExitBusy = false },
+                        )
+                    }
 
-            else -> navigator.pop()
+                else -> exitRoute(navigator)
+            }
         }
     }
     val onBack: () -> Unit = backAction
@@ -369,11 +379,13 @@ fun VideoPlayRoute(
     // 只补这一个入口: 原版 onPause() 本身不暂停 (只结束计时 + saveRead + uploadProgress),
     // 所以“退后台继续出声”是原版行为, 不在这里改。
     val onTitleClick: () -> Unit = {
-        // 直投无书: 没有详情页可去 (入口在直投态已不渲染, 这里只堆兼其他路径误调)
-        if (book != null) {
+        // 直投无书: 没有详情页可去 (入口在直投态已不渲染, 这里只堆兼其他路径误调)。
+        // 取引擎当前书而非路由旧快照: 换源后 bookUrl/origin 已随 Session 变更。
+        val currentBook = screenModel.shared.curBook ?: book
+        if (currentBook != null) {
             screenModel.onPausePlayback()
             navigator.push(
-                AppRoute.BookInfo(book.toRouteRef()),
+                AppRoute.BookInfo(currentBook.toRouteRef()),
                 resultKey = RouteResults.BOOK_INFO,
             )
         }
@@ -435,7 +447,7 @@ fun VideoPlayRoute(
                         tint = AppTheme.colors.primaryText,
                     )
                 }
-                IconButton(onClick = screenModel::onToggleShelf) {
+                IconButton(onClick = { screenModel.onToggleShelf() }) {
                     Icon(
                         painter = rememberPainter(
                             if (state.inShelf) "ic_star" else "ic_star_border"
@@ -469,20 +481,27 @@ fun VideoPlayRoute(
     // 导入链用户选择阶段 (webFile 书点"上架"时的下载导入): 阶段归模型, 本组合只呈现
     ImportStageDialog(screenModel.importStages)
 
-    // 未入架书退出确认 (与阅读页同一套文案与开关): 确定=入架留在本页, 取消=退出
+    // 未入架书退出确认 (与阅读页同一套文案与开关): 确定=复用 onToggleShelf 入架留页, 取消=丢弃并退出
     if (showAddToShelfConfirm) {
         screenModel.shared.curBook?.let { curBook ->
-            AppAlertDialog(
+            UnshelvedBookExitDialog(
+                bookName = curBook.name,
+                busy = unshelvedExitBusy,
                 onDismissRequest = { showAddToShelfConfirm = false },
-                title = stringResource(Res.string.add_to_bookshelf),
-                message = stringResource(Res.string.check_add_bookshelf, curBook.name),
-                okButton = AlertButton(stringResource(Res.string.ok)) {
-                    screenModel.onToggleShelf()
-                    showAddToShelfConfirm = false
+                onAddToShelf = {
+                    unshelvedExitBusy = true
+                    screenModel.onToggleShelf { ok ->
+                        unshelvedExitBusy = false
+                        if (ok) showAddToShelfConfirm = false
+                    }
                 },
-                cancelButton = AlertButton(stringResource(Res.string.cancel)) {
-                    showAddToShelfConfirm = false
-                    navigator.pop()
+                onCancelExit = {
+                    unshelvedExitBusy = true
+                    curBook.sessionCopy().discardUnshelvedAndExit(
+                        navigator = navigator,
+                        onBeforeExit = { showAddToShelfConfirm = false },
+                        onFinished = { unshelvedExitBusy = false },
+                    )
                 },
             )
         }

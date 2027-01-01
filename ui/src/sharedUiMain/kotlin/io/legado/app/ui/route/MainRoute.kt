@@ -108,7 +108,9 @@ import io.legado.app.ui.main.explore.ExploreUiEvent
 import io.legado.app.ui.main.explore.ExploreUiState
 import io.legado.app.ui.main.home.HomeScreen
 import io.legado.app.ui.main.home.HomeScreenModel
+import io.legado.app.ui.main.home.HomeSectionAddDialog
 import io.legado.app.ui.main.home.HomeSectionManageDialog
+import io.legado.app.ui.main.home.HomeTabEditDialog
 import io.legado.app.ui.main.home.HomeTabManageDialog
 import io.legado.app.ui.main.home.SectionCoverRow
 import io.legado.app.ui.main.home.SectionTitleRow
@@ -472,9 +474,11 @@ private fun HomeTabContent(
 ) {
     val state by screenModel.state.collectAsState()
     val scope = rememberCoroutineScope()
-    // 顶栏两个管理入口的弹窗态由 ScreenModel 持有, 本 Route 据此渲染 shared 对话框
+    // 顶栏入口的弹窗态由 ScreenModel 持有, 本 Route 据此渲染 shared 对话框
+    val addSectionOf by screenModel.addSectionOf.collectAsState()
     val manageSectionOf by screenModel.manageSectionOf.collectAsState()
     val manageTab by screenModel.manageTab.collectAsState()
+    val editTab by screenModel.editTab.collectAsState()
 
     // 对照 HomeTabFragment.sectionCallback.onBookClick 的分流
     // sharedToken: 被点封面自签的页转场配对 token (只有进详情/音频页时才交给导航)
@@ -543,16 +547,30 @@ private fun HomeTabContent(
         },
     )
 
-    // 顶栏"管理展示项" (对照 main_home 菜单 menu_manage_section)
+    // 顶栏"添加栏目"流程: 目标分组为点开时的当前分组
+    addSectionOf?.let { tabTitle ->
+        HomeSectionAddDialog(
+            tabTitle = tabTitle,
+            onDismiss = { screenModel.closeAddSection() },
+        )
+    }
+    // 顶栏"栏目管理" (对照 main_home 菜单 menu_manage_section)
     manageSectionOf?.let { tabTitle ->
         HomeSectionManageDialog(
             tabTitle = tabTitle,
             onDismiss = { screenModel.closeManageSection() },
         )
     }
-    // 顶栏"管理分组" (对照 main_home 菜单 menu_manage_tab)
+    // 顶栏"分组管理" (对照 main_home 菜单 menu_manage_tab)
     if (manageTab) {
         HomeTabManageDialog(onDismiss = { screenModel.closeManageTab() })
+    }
+    // 长按分组 tab → 编辑该分组 (重命名/删除)
+    editTab?.let { tabTitle ->
+        HomeTabEditDialog(
+            oldTitle = tabTitle,
+            onDismiss = { screenModel.closeEditTab() },
+        )
     }
 }
 
@@ -1079,7 +1097,6 @@ private fun BookshelfTabContent(
 
     val callbacks = remember(navigator, currentGroupId) {
         BookshelfActionsCallbacks(
-            onRefresh = { viewModel.upToc() },
             onAddLocalBook = { navigator.push(AppRoute.ImportBook) },
             onAddRemoteBook = { navigator.push(AppRoute.RemoteBook) },
             onShowAddBookByUrlAlert = { showAddByUrl = true },

@@ -13,9 +13,15 @@ import io.legado.app.constant.AppLog
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.BookProgress
 import io.legado.app.data.entities.Bookmark
-import io.legado.app.help.IntentData
+import io.legado.app.help.book.isNotShelf
+import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.toast.Toasters
+import io.legado.app.model.session.sessionCopy
 import io.legado.app.ui.book.bookmark.BookmarkDialog
+import io.legado.app.ui.book.manage.UnshelvedBookExitDialog
+import io.legado.app.ui.book.manage.addUnshelvedToShelf
+import io.legado.app.ui.book.manage.discardUnshelvedAndExit
+import io.legado.app.ui.book.manage.exitRoute
 import io.legado.app.ui.book.manga.MangaReaderScreenContent
 import io.legado.app.ui.book.manga.MangaReaderScreenModel
 import io.legado.app.ui.book.manga.MangaReaderUiEvent
@@ -25,6 +31,7 @@ import io.legado.app.ui.book.read.ReadBookEvents
 import io.legado.app.ui.book.read.config.ClickRegionalConfigDialogHost
 import io.legado.app.ui.compose.component.AlertButton
 import io.legado.app.ui.compose.component.AppAlertDialog
+import io.legado.app.ui.compose.platform.AppBackHandler
 import io.legado.app.ui.dialog.NumberPickerDialog
 import io.legado.app.ui.root.AppNavigator
 import io.legado.app.ui.root.AppRoute
@@ -78,22 +85,35 @@ fun MangaReaderRoute(
     val systemTime by screenModel.systemTime.collectAsState()
     // 栈顶判定改为响应式: collectAsState 订阅 backStack, 栈变化触发重组刷新 lambda 捕获值
     val backStack by navigator.backStack.collectAsState()
+    val isTopEntry = backStack.lastOrNull()?.id == entry.id
     val scope = rememberCoroutineScope()
 
-    // 目标与定位一起交模型: 换书/同书新定位/同书无定位由模型按冻结内容键分类,
-    // 定位统一在目标目录提交后才施加 (未就绪时只暂存最新一次)。
-    val contentKey = route.book.contentKey
-    LaunchedEffect(
-        contentKey, route.chapterIndex, route.chapterPos,
-        route.tocChapterIndex, route.tocChapterPos,
-    ) {
+    // 目标与定位一起交模型: 换书/同书新定位/同书目录选章由引擎按冻结内容键与
+    // Session 完整目录分类; 目录选章只传本条章址, 不把路由旧序号当权威。
+    suspend fun accept(r: AppRoute.MangaReader) {
         screenModel.acceptRouteContent(
-            book = route.book,
-            key = contentKey,
-            chapterIndex = route.tocChapterIndex ?: route.chapterIndex,
-            chapterPos = route.tocChapterPos ?: route.chapterPos,
-            tocChapter = route.tocChapterIndex != null,
+            book = r.book,
+            key = r.book.contentKey,
+            chapterIndex = r.chapterIndex,
+            chapterPos = r.chapterPos,
+            tocSelection = r.tocSelection?.takeIf { it.bookKey == r.book.contentKey },
         )
+    }
+    // 首次按自身参数执行; 宿主重建已接纳过本目标的模型不重放旧定位。
+    // 之后每次复用导航都执行 —— 复用导航参数可能与上次完全相同
+    // (如反转目录后再选同一序号), 按参数值做键会静默丢掉这次选择
+    LaunchedEffect(Unit) {
+        if (!screenModel.hasAcceptedRouteContent) accept(route)
+        navigator.newIntentsFor(entry.id).collect { intent ->
+            (intent as? AppRoute.MangaReader)?.let { accept(it) }
+        }
+    }
+
+    // 冷恢复种子跟随当前已接纳书籍 (含换源/目录提交后的独立快照); 不产生新导航/转场。
+    LaunchedEffect(entry.id) {
+        screenModel.acceptedBookRef.collect { ref ->
+            if (ref != null) navigator.updateBookRef(entry.id, ref)
+        }
     }
 
     // 订阅子页结果回填 (对照 ReadMangaActivity.Content LaunchedEffect + VideoPlayRoute)
@@ -159,17 +179,28 @@ fun MangaReaderRoute(
     }
 
     // 返回栈由导航器统一管理; 目录派发独立 BookRef 快照 + resultKey
-    val onBack: () -> Unit = { navigator.pop() }
+    var showAddToShelfDialog by remember { mutableStateOf(false) }
+    var unshelvedExitBusy by remember { mutableStateOf(false) }
+    val onBack: () -> Unit = {
+        if (!unshelvedExitBusy) {
+            val exitBook = screenModel.currentBook ?: book
+            when {
+                !exitBook.isNotShelf -> exitRoute(navigator)
+                !AppConfigProviders.get().showAddToShelfAlert -> {
+                    unshelvedExitBusy = true
+                    exitBook.sessionCopy().discardUnshelvedAndExit(
+                        navigator = navigator,
+                        onFinished = { unshelvedExitBusy = false },
+                    )
+                }
+                else -> showAddToShelfDialog = true
+            }
+        }
+    }
+    AppBackHandler(enabled = isTopEntry) { onBack() }
     // 目录弹窗显示开关 (窄屏目录入口, 对照阅读页 ReaderDialogEvent.Toc → TocDialogHost)
     var showTocDialog by remember { mutableStateOf(false) }
     val onOpenToc: () -> Unit = {
-        // 目录的内存章节来源 = IntentData.chapterList → TocScreenModel 自身缓存 → DB 兜底
-        // (漫画不进 ActiveReadBookRegistry, 未落库的书只有这一条内存通路)。
-        // IntentData.book 不传: 目录直接收 screenModel.currentBook, 而 IntentData 是"取一次即
-        // 失效"的全局槽, 写了没人取会残留, 被后续深链/详情页的 IntentData.book 消费点捡走
-        IntentData.chapterList = screenModel.chapterList
-        // 目录弹窗 (对照阅读页 ReaderDialogEvent.Toc → TocDialogHost; 原 push Toc 全屏路由,
-        // 迁移后选章经 onOpenChapter 直接处理, 不再走 RouteResults.TOC 回传)
         showTocDialog = true
     }
     // 顶栏标题点击进书籍详情 (对照 app 端 MangaMenu toolbar click → openBookInfoActivity;
@@ -234,7 +265,7 @@ fun MangaReaderRoute(
         clickActionConfig = state.clickActionConfig,
         onBack = onBack,
         // 键盘快捷键仅栈顶路由响应 (对照小说阅读端 isTopEntry, 目录/详情等子页在栈顶时不翻背景的书)
-        isTopEntry = { backStack.lastOrNull()?.id == entry.id },
+        isTopEntry = { isTopEntry },
         // 菜单显隐 → 系统栏显隐 (对照原版 ReadMangaActivity.upSystemUiVisibility(menuIsVisible)
         // → toggleSystemBar: 菜单显示恢复状态栏/导航栏, 菜单隐藏沉浸式全屏)
         onMenuVisibleChange = { visible ->
@@ -389,18 +420,48 @@ fun MangaReaderRoute(
     }
 
     // 目录弹窗 (对照阅读页 ReaderDialogEvent.Toc → TocDialogHost 全高底部弹窗;
-    // 选章跳转对齐原 RouteResults.TOC 回传消费 → OpenChapter 事件, 关闭由宿主回调处理)
+    // 选章经 OpenChapter 事件处理, 关闭由宿主回调处理)
     if (showTocDialog) {
         TocDialogHost(
             // 必须用阅读器现行书籍, 不能用路由快照 book: 换源后 currentBook 换了 bookUrl,
             // 旧 url 的行已被删, 目录按旧 url 查库只会空白; 进度类字段也停在进入时的值
             book = screenModel.currentBook ?: book,
             navigator = navigator,
-            onOpenChapter = { _, index, pos, _ ->
-                showTocDialog = false
-                screenModel.dispatch(MangaReaderUiEvent.OpenChapter(index, pos))
+            // 反转/重排会让弹窗目录重新编号: 只把点击时冻结的章址交引擎, chapters 参数
+            // 仅供本次点击解析 (不能当权威目录写回; 权威目录来自目标 Session)。
+            onOpenChapter = { chapter, index, pos, chapters ->
+                val chapterUrl = chapter?.url
+                    ?: chapters.firstOrNull { it.index == index }?.url
+                if (!chapterUrl.isNullOrEmpty()) {
+                    showTocDialog = false
+                    screenModel.selectTocChapter(chapterUrl, pos)
+                }
             },
             onDismiss = { showTocDialog = false },
+        )
+    }
+
+    if (showAddToShelfDialog) {
+        val dialogBook = screenModel.currentBook ?: book
+        UnshelvedBookExitDialog(
+            bookName = dialogBook.name,
+            busy = unshelvedExitBusy,
+            onDismissRequest = { showAddToShelfDialog = false },
+            onAddToShelf = {
+                unshelvedExitBusy = true
+                dialogBook.sessionCopy().addUnshelvedToShelf(scope) { ok ->
+                    unshelvedExitBusy = false
+                    if (ok) showAddToShelfDialog = false
+                }
+            },
+            onCancelExit = {
+                unshelvedExitBusy = true
+                dialogBook.sessionCopy().discardUnshelvedAndExit(
+                    navigator = navigator,
+                    onBeforeExit = { showAddToShelfDialog = false },
+                    onFinished = { unshelvedExitBusy = false },
+                )
+            },
         )
     }
 }

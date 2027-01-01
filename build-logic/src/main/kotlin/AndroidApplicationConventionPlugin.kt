@@ -20,6 +20,10 @@ class AndroidApplicationConventionPlugin : Plugin<Project> {
                     ComposeWordBoundaryFix::class.java,
                     InstrumentationScope.ALL,
                 ) {}
+                variant.instrumentation.transformClassesWith(
+                    CronetLibraryLoaderFix::class.java,
+                    InstrumentationScope.ALL,
+                ) {}
                 variant.instrumentation.setAsmFramesComputationMode(
                     FramesComputationMode.COMPUTE_FRAMES_FOR_INSTRUMENTED_METHODS
                 )
@@ -27,10 +31,14 @@ class AndroidApplicationConventionPlugin : Plugin<Project> {
         }
 
         extensions.configure<ApplicationExtension> {
-            compileSdk = 37
+            compileSdk {
+                version = release(37) {
+                    minorApiLevel = 1
+                }
+            }
             defaultConfig {
                 minSdk = 24
-                targetSdk = 36
+                targetSdk = 37
             }
             compileOptions {
                 configureJavaCompat21()

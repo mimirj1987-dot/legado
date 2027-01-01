@@ -14,8 +14,6 @@ import io.legado.app.data.AppDatabaseProviders
 import io.legado.app.data.AppDbAccessor
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.appDb
-import io.legado.app.data.entities.BookSource
-import io.legado.app.help.AppCacheManager
 import io.legado.app.help.IntentData
 import io.legado.app.help.IntentDataAccessor
 import io.legado.app.help.IntentDataProviders
@@ -30,7 +28,6 @@ import io.legado.app.help.config.AppConfig
 import io.legado.app.help.config.ThemeConfigStore
 import io.legado.app.help.config.AppConfigAccessor
 import io.legado.app.help.config.AppConfigProviders
-import io.legado.app.help.config.SourceConfig
 import io.legado.app.help.config.ThemeConfig
 import io.legado.app.help.config.ThemeConfigData
 import io.legado.app.help.config.ThemeConfigProvider
@@ -39,17 +36,13 @@ import io.legado.app.help.http.CookieStore
 import io.legado.app.help.http.KmpHttpClient
 import io.legado.app.help.http.OkHttpClientProvider
 import io.legado.app.help.http.OkHttpClientProviders
-import io.legado.app.help.source.SourceHelpAccessor
-import io.legado.app.help.source.SourceHelpAccessors
+import io.legado.app.help.image.SharedBitmapProvider
 import io.legado.app.help.source.registerAndroidVerificationUiProvider
 import io.legado.app.help.storage.AndroidDataStorage
 import io.legado.app.help.storage.DataStorageProviders
-import io.legado.app.model.ActiveReadBookRegistry
 import io.legado.app.model.ActiveReadBookStateProvider
-import io.legado.app.model.AudioPlay
 import io.legado.app.model.Debug
 import io.legado.app.model.anime.VideoSourceDelegateImpl
-import io.legado.app.model.fileBook.BitmapProviderImpl
 import io.legado.app.model.fileBook.BitmapProviders
 import io.legado.app.model.fileBook.ZipFileWrapperFactoryImpl
 import io.legado.app.model.fileBook.ZipFileWrapperFactoryProviders
@@ -89,7 +82,6 @@ object WebBookProvidersImpl :
     IntentDataAccessor,
     RegexReplacer,
     OkHttpClientProvider,
-    SourceHelpAccessor,
     ThemeConfigProvider {
 
     // ---- AppDbAccessor ----
@@ -428,7 +420,7 @@ object WebBookProvidersImpl :
     // - 前插 index 0: 挑战成功重发 chain.proceed 重新过 shared HttpHelper 的 cookie bridge
     //   拦截器, loadRequest 从 CookieStore 合入新解 cf_clearance (mergeCookies 后参覆盖);
     // - 独立拦截器实例: host 去重锁与兼容层 (NetworkHelper.client) 互不串味;
-    // - 代理链 getProxyClient 未挂 (遗留, 书源代理场景挑战不可解)。
+    // - 设了代理的书源请求走 HttpHelper.getProxyClient, 不经本拦截器 (求解用的 WebView 不经书源代理)。
     override val okHttpClient: KmpHttpClient by lazy {
         io.legado.app.help.http.okHttpClient.newBuilder()
             .apply { interceptors().addAll(0, listOf(bookSourceCloudflareInterceptor)) }
@@ -439,24 +431,6 @@ object WebBookProvidersImpl :
         CloudflareInterceptor(App.instance, BookSourceChallengeCookieResolver()) {
             UserAgentProviders.get()
         }
-    }
-
-    // ---- SourceHelpAccessor ----
-    // 桥接活动阅读页/AudioPlay/SourceConfig/AppCacheManager, 供 shared SourceHelp 走 provider 间接调用
-    override fun getCachedReadingBookSource(key: String?): BookSource? =
-        ActiveReadBookRegistry.current?.bookSource?.value?.takeIf { it.bookSourceUrl == key }
-
-    override fun getCachedAudioBookSource(key: String?): BookSource? =
-        AudioPlay.bookSource?.takeIf { it.bookSourceUrl == key }
-
-    override fun onBookSourceDeleted(key: String) {
-        SourceConfig.removeSource(key)
-        AppCacheManager.clearSourceVariables()
-    }
-
-    override fun onBookSourcesDeleted(keys: List<String>) {
-        SourceConfig.removeSources(keys)
-        AppCacheManager.clearSourceVariables()
     }
 
     // ---- ThemeConfigProvider ----
@@ -499,7 +473,7 @@ object WebBookProvidersImpl :
         ThemeConfig.applyDayNight(App.instance)
     }
 
-    /** 包装无参 ThemeConfig.applyDayNight (initNightMode + applyTheme + postEvent, 不写 themeMode) */
+    /** 包装无参 ThemeConfig.applyDayNight (applyTheme + postEvent, 不写 themeMode) */
     override fun applyThemeMode() {
         ThemeConfig.applyDayNight(App.instance)
     }
@@ -561,11 +535,9 @@ fun registerAndroidWebBookProviders() {
     RuleRegexes.register(null)
     registerRuleRegexForJsonPath()
     OkHttpClientProviders.register(impl)
-    // CbzFile 下沉新增: 注册 BitmapProvider (封面提取 BitmapFactory) + ZipFileWrapperFactory (zip 工厂)
-    BitmapProviders.register(BitmapProviderImpl)
+    // CbzFile 下沉新增: 注册 BitmapProvider (SharedBitmapProvider) + ZipFileWrapperFactory (zip 工厂)
+    BitmapProviders.register(SharedBitmapProvider)
     ZipFileWrapperFactoryProviders.register(ZipFileWrapperFactoryImpl)
-    // SourceHelp 下沉新增: 注册 SourceHelpAccessor (桥接 ReadBook/AudioPlay/SourceConfig/AppCacheManager)
-    SourceHelpAccessors.register(impl)
     // ImportThemeViewModelShared 下沉新增: 注册 ThemeConfigProvider (桥接 ThemeConfig.configList 读 + addConfig 写)
     ThemeConfigProviders.register(impl)
     // 注册 AppDatabase 单例 provider (app 端委托 appDb lazy 单例)

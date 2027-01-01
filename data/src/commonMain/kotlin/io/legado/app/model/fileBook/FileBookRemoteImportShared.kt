@@ -21,11 +21,13 @@ import io.legado.app.utils.readAllAndClose
 import io.legado.app.utils.File
 import io.legado.app.utils.systemCurrentTimeMillis
 import io.legado.app.utils.toInputStream
+import io.legado.app.utils.ignoreError
 import io.legado.app.lib.webdav.WebDav
 import io.legado.app.model.analyzeRule.CustomUrl
 import io.legado.app.model.fileBook.FileBook.isBookFile
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlin.coroutines.cancellation.CancellationException
 /**
  * 远程书籍导入编排 (四端共用的唯一一份):
  * [importRemoteBook] / [importBook] / [mergeBook] / [downloadRemoteBook]。
@@ -62,7 +64,6 @@ object FileBookRemoteImportShared {
         downloadFile: Boolean,
     ): Book {
         val accessor = FileBookProviders.get()
-        val bookDao = AppDbProviders.get().bookDao
         // 本请求: 解包/落库/导入都挂在发起这次远程导入的协程上 (取消原样终结)
         val requestJob = currentCoroutineContext()[Job]
         val origin = remoteOrigin(path, serverID)
@@ -76,7 +77,6 @@ object FileBookRemoteImportShared {
                 author = "",
                 originName = name,
                 latestChapterTime = lastModify,
-                order = bookDao.minOrder() - 1,
                 origin = origin,
                 type = BookType.video or BookType.local,
             )
@@ -99,7 +99,6 @@ object FileBookRemoteImportShared {
                 author = "",
                 originName = name,
                 latestChapterTime = lastModify,
-                order = bookDao.minOrder() - 1,
                 origin = origin,
                 type = BookType.audio or BookType.local,
             )
@@ -124,7 +123,6 @@ object FileBookRemoteImportShared {
                     author = "",
                     originName = name,
                     latestChapterTime = lastModify,
-                    order = bookDao.minOrder() - 1,
                     origin = origin,
                     type = BookType.image or BookType.local
                 ).apply {
@@ -147,7 +145,6 @@ object FileBookRemoteImportShared {
                     author = "",
                     originName = name,
                     latestChapterTime = lastModify,
-                    order = bookDao.minOrder() - 1,
                     origin = origin,
                     type = BookType.text or BookType.local
                 ).apply {
@@ -222,12 +219,23 @@ object FileBookRemoteImportShared {
      */
     suspend fun importRemoteMediaDir(dirRef: String, dirType: LocalMediaDirType): Book {
         val displayName = RemoteDirAccess.displayName(dirRef)
-        val parent = currentCoroutineContext()[Job]
+        // 根目录只列举一次, 元数据与首文件封面共用; 列不到或完全空不落库
+        val rootChildren = try {
+            RemoteDirAccess.listChildren(dirRef)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.put("读取目录元数据失败: $dirRef\n${e.message}", e)
+            throw e
+        }
+        if (rootChildren.isEmpty()) {
+            throw NoStackTraceException("该目录没有可导入的内容")
+        }
         // 漫画目录没有侧车封面时用排序第一张图当显示封面 (正文里仍是第一页)
         val metadata = RemoteDirMetadata.read(
             dirRef,
             firstImageFallback = dirType == LocalMediaDirType.comic,
-            parent = parent,
+            rootChildren = rootChildren,
         )
         val book = Book(
             bookUrl = dirRef,
@@ -237,30 +245,20 @@ object FileBookRemoteImportShared {
             originName = metadata?.name?.takeIf { it.isNotBlank() } ?: displayName,
             origin = dirRef,
             latestChapterTime = systemCurrentTimeMillis(),
-            order = AppDbProviders.get().bookDao.minOrder() - 1,
             type = when (dirType) {
                 LocalMediaDirType.video -> BookType.video or BookType.local or BookType.mediaDir
                 LocalMediaDirType.audio -> BookType.audio or BookType.local or BookType.mediaDir
                 LocalMediaDirType.comic -> BookType.image or BookType.local or BookType.mediaDir
             },
         )
-        // 先按真实目录模型枚举一次: 没有任何章节/页的目录不落库 (导入即失败, 不留空书)
-        // 选中的约定名封面项不是正文页; 单纯顺序第一张不受影响
         metadata?.coverRef?.let { book.putVariable(MEDIA_DIR_COVER_VARIABLE, it) }
-        if (MediaDirFileBook.getChapterList(book, currentCoroutineContext()[Job]).isEmpty()) {
-            throw NoStackTraceException("该目录没有可导入的内容")
-        }
+        // 章节数在目录加载时由 MediaDirFileBook.getChapterList 写入
         // 封面按目录引用派生到固定缓存路径: 目录书已在书架时先判重, 不覆盖其封面也不留无引用封面
         requireNoDuplicateShelfBook(book)
-        metadata?.coverBytes?.let { bytes ->
-            val coverPath = FileBookProviders.get().getCoverPath(dirRef)
-            val written = runCatching {
-                BitmapProviders.get().decodeStreamAndCompressToJpeg(
-                    bytes.toInputStream(), File(coverPath), 90,
-                )
-            }.onFailure { AppLog.put("写入目录书封面失败\n${it.message}", it) }
-                .getOrDefault(false)
-            if (written) book.coverUrl = coverPath
+        val coverWritten = metadata?.coverBytes?.let { writeMediaDirCoverBytes(book, it) } == true
+        if (!coverWritten && dirType != LocalMediaDirType.comic) {
+            MediaDirFileBook.firstImportMediaRef(book, rootChildren)
+                ?.let { upMediaDirCover(book, it) }
         }
         return importBook(book)
     }
@@ -269,7 +267,7 @@ object FileBookRemoteImportShared {
      * 列出压缩包里的书文件 (只读中央目录, 不下载整包)。
      *
      * @param archiveSize 包字节数 (目录列表已带, 不再单独问服务器)
-     * @return null = 包打不开 (定位不到/容器不支持/读取失败), 空列表 = 包能开但没有书文件
+     * @return null = 包不可定位/格式不支持, 空列表 = 成功读取但没有书文件; 读取失败抛出异常
      */
     suspend fun listArchiveBookFiles(book: Book, archiveSize: Long): List<ArchiveBookFile>? {
         val archive = archiveBook(book, archiveSize) ?: return null
@@ -281,7 +279,7 @@ object FileBookRemoteImportShared {
                 .map { (entry, name) -> ArchiveBookFile(entry.name, name) }
         } finally {
             result.wrapper.close()
-            runCatching { result.closeable?.close() }
+            ignoreError { result.closeable?.close() }
         }
     }
 
@@ -316,7 +314,7 @@ object FileBookRemoteImportShared {
      * 取出压缩包里指定条目的字节 (只取该条目, 不下载整包)。
      *
      * 返回前容器与附加句柄一律关闭: 后续保存/重试都不再触碰压缩包。
-     * 取不到包或条目时返回 null。
+     * 包不可定位、条目不存在或不支持时返回 null; 打开、枚举和解压失败抛出异常。
      */
     suspend fun materializeArchiveEntry(
         book: Book,
@@ -336,7 +334,7 @@ object FileBookRemoteImportShared {
             )
         } finally {
             result.wrapper.close()
-            runCatching { result.closeable?.close() }
+            ignoreError { result.closeable?.close() }
         }
     }
 
@@ -423,7 +421,7 @@ object FileBookRemoteImportShared {
      *
      * @return 本次使用的目标引用 (构造不出时为 null), 供调用方做本批次内的目标去重。
      */
-    internal suspend fun requireNoDuplicateBeforeSave(
+    suspend fun requireNoDuplicateBeforeSave(
         saveFileName: String,
         targetRef: String? = null,
     ): String? {
@@ -540,19 +538,62 @@ object FileBookRemoteImportShared {
         return localBook
     }
 
+    /** 侧车封面字节写盘; 实际写成功才指向缓存路径, 失败留给首文件回退。 */
+    fun writeMediaDirCoverBytes(book: Book, bytes: ByteArray): Boolean {
+        val coverPath = FileBookProviders.get().getCoverPath(book.bookUrl)
+        val written = try {
+            BitmapProviders.get().decodeBytesAndCompressToJpeg(
+                bytes, File(resolveStoredLocalPath(coverPath)), 90,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLog.put("写入目录书封面失败\n${e.message}", e)
+            false
+        }
+        if (written) book.coverUrl = coverPath
+        return written
+    }
+
+    /** 派生封面缓存是否已有文件, 供详情刷新判断是否需要重新取首文件封面。 */
+    fun mediaCoverCacheExists(book: Book): Boolean {
+        val coverPath = FileBookProviders.get().getCoverPath(book.bookUrl)
+        return FileUtilsCommon.exist(resolveStoredLocalPath(coverPath))
+    }
+
     /**
-     * 远端视频封面: 直链 + 当前凭据走平台媒体取图入口 (首帧, 只读所需片段), 不下载整份文件。
-     * 平台没有远端取图入口时保持无封面, 不影响导入。
+     * 目录书首文件封面: 本地走平台媒体取图, 远程走 URL + 当前凭据入口。
+     * 平台没有取图入口或首文件取不到图时保持默认封面, 不影响导入/刷新。
      */
-    private fun extractVideoCover(book: Book, webDav: WebDav) {
+    fun upMediaDirCover(book: Book, fileRef: String): Boolean {
+        if (RemoteDirAccess.isRemoteRef(fileRef)) {
+            val webDav = AppWebDavShared.webDavForPath(
+                fileRef.substring(BookType.webDavTag.length)
+            ) ?: return false
+            return extractVideoCover(book, webDav)
+        }
+        val coverPath = FileBookProviders.get().getCoverPath(book.bookUrl)
+        val extracted = runCatching {
+            FileBookProviders.get().extractMediaCover(fileRef, resolveStoredLocalPath(coverPath))
+        }.getOrDefault(false)
+        if (extracted) book.coverUrl = coverPath
+        return extracted
+    }
+
+    /**
+     * 远端媒体封面: 直链 + 当前凭据走平台媒体取图入口 (视频取首帧/目录首文件, 只读所需片段),
+     * 不下载整份文件。平台没有远端取图入口时保持无封面, 不影响导入。
+     */
+    private fun extractVideoCover(book: Book, webDav: WebDav): Boolean {
         val accessor = FileBookProviders.get()
-        val url = webDav.httpUrl ?: return
+        val url = webDav.httpUrl ?: return false
         val headers = mapOf(webDav.authorization.name to webDav.authorization.data)
         val coverUrl = accessor.getCoverPath(book.bookUrl)
         val extracted = runCatching {
             accessor.extractRemoteMediaCover(url, headers, resolveStoredLocalPath(coverUrl))
         }.getOrDefault(false)
         if (extracted) book.coverUrl = coverUrl
+        return extracted
     }
 
     /**
@@ -566,7 +607,7 @@ object FileBookRemoteImportShared {
         if (!origin.startsWith(BookType.webDavTag)) {
             throw NoStackTraceException("Book file is not webDav File")
         }
-        val webDav = AppWebDavShared.webDavForPath(origin.substring(BookType.webDavTag.length))
+        val webDav = AppWebDavShared.webDavForPathAwait(origin.substring(BookType.webDavTag.length))
             ?: throw NoStackTraceException("webDav没有配置")
         val fileName = if (book.isArchive) book.archiveName else book.originName
         val fileUriStr = accessor.saveBookFileFromWebDav(webDav, fileName)

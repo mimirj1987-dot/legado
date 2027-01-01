@@ -8,6 +8,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -31,15 +32,11 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.legado.app.constant.AppConst
+import io.legado.app.constant.AppLog
 import io.legado.app.constant.PageAnim
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookProgress
-import io.legado.app.help.book.BookStorageProviders
-import io.legado.app.help.book.copyProgressFrom
-import io.legado.app.help.book.isLocal
-import io.legado.app.help.book.isRemoteVideo
-import io.legado.app.help.book.isMediaDirBook
 import io.legado.app.help.book.isNotShelf
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.config.HelpVersion
@@ -49,11 +46,11 @@ import io.legado.app.help.config.LocalConfigShared
 import io.legado.app.help.config.LocalReadConfigProviders
 import io.legado.app.help.config.ReadBookConfigProviders
 import io.legado.app.help.config.ReadBookConfigShared
-import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.service.ServiceLaunchers
 import io.legado.app.help.toast.Toasters
 import io.legado.app.model.ActiveReadBookRegistry
 import io.legado.app.model.ReadBookPlatforms
+import io.legado.app.model.session.sessionCopy
 import io.legado.app.ui.about.AppLogDialog
 import io.legado.app.ui.book.bookmark.BookmarkDialog
 import io.legado.app.ui.book.read.CharsetDialog
@@ -69,10 +66,11 @@ import io.legado.app.ui.book.read.ReadConfigChange
 import io.legado.app.ui.book.read.ReadMenuAction
 import io.legado.app.ui.book.read.ReadMenuController
 import io.legado.app.data.entities.Bookmark
-import io.legado.app.ui.book.manage.ShelfDeleteConfirmDialog
-import io.legado.app.ui.book.manage.ShelfDeleteRequest
-import io.legado.app.ui.book.manage.confirmShelfDelete
-import io.legado.app.ui.book.manage.startShelfDelete
+import io.legado.app.ui.book.manage.UnshelvedBookExitDialog
+import io.legado.app.ui.book.manage.addUnshelvedToShelf
+import io.legado.app.ui.book.manage.discardUnshelvedAndExit
+import io.legado.app.ui.book.manage.exitRoute
+import io.legado.app.ui.book.read.BaseReadMenuState
 import io.legado.app.ui.book.read.ReaderDialogEvent
 import io.legado.app.ui.book.read.ReaderPlatformProvider
 import io.legado.app.ui.book.read.ReaderPlatformProviders
@@ -110,26 +108,23 @@ import io.legado.app.ui.compose.platform.rememberCustomPageKeys
 import io.legado.app.ui.reader.ReaderDictWord
 import io.legado.app.ui.root.AppNavigator
 import io.legado.app.ui.root.AppRoute
-import io.legado.app.ui.root.BookRef
+import io.legado.app.ui.root.BookContentKey
 import io.legado.app.ui.root.OnRouteLifecycle
 import io.legado.app.ui.root.PlatformCapabilityProviders
 import io.legado.app.ui.root.RouteEntry
 import io.legado.app.ui.root.RouteResultPayload
 import io.legado.app.ui.root.RouteResults
 import io.legado.app.ui.root.ScreenModelStore
-import io.legado.app.ui.root.asBook
-import io.legado.app.ui.root.contentKey
 import io.legado.app.ui.root.toRouteRef
 import io.legado.app.ui.widget.dialog.HelpDialog
+import io.legado.app.utils.ignoreError
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import legado.ui.generated.resources.Res
-import legado.ui.generated.resources.add_to_bookshelf
 import legado.ui.generated.resources.cancel
 import legado.ui.generated.resources.chapter_pay
 import legado.ui.generated.resources.chapter_jump_confirm
 import legado.ui.generated.resources.chapter_jump_confirm_msg
-import legado.ui.generated.resources.check_add_bookshelf
 import legado.ui.generated.resources.cloud_progress_exceeds_current
 import legado.ui.generated.resources.draw
 import legado.ui.generated.resources.name
@@ -156,8 +151,6 @@ fun ReaderRoute(
     screenModelStore: ScreenModelStore,
 ) {
     val route = entry.route as AppRoute.Reader
-    // asBook() 每次 copy() 新实例, remember(route) 固定后 LaunchedEffect(book) 只在换路由时重启
-    val book = remember(route) { route.book.asBook() }
     val provider = requireNotNull(ReaderPlatformProviders.getOrNull()) {
         "ReaderPlatformProvider must be registered before opening ReaderRoute"
     }
@@ -259,6 +252,8 @@ fun ReaderRoute(
     //    都会重算, 离开可见期恢复非阅读页规则。
     ReaderSystemBarAppearanceEffect(screenModel)
 
+    val currentBook by screenModel.viewModel.book.collectAsState()
+
     // region 排版参数注入（对照原版 ContentTextView.onSizeChanged → ChapterProvider.upViewSize
     // + TextStyleProvider.upStyle）
     val density = LocalDensity.current
@@ -274,41 +269,71 @@ fun ReaderRoute(
     LaunchedEffect(Unit) {
         ReadBookEvents.configChange.collect { changes ->
             if (changes.any { it in relayoutChanges }) configVersion++
+            // 正文处理参数变更 (简繁转换/替换规则/对齐等): 丢弃已处理正文重跑正文处理链
+            // (对照原版 UP_CONFIG_LOAD_CONTENT → ReadBook.loadContent(resetPageOffset = false))
+            if (ReadConfigChange.LOAD_CONTENT in changes) {
+                screenModel.viewModel.reloadProcessedContent()
+            }
         }
     }
     // 正文区实测尺寸 / 阅读配置变化 → 以新视口重排（VM 内部对高度-only 变化去抖，
     // 宽度变化即时，见 ReadBookViewModelShared.updateLayoutConfig）
     LaunchedEffect(
-        screenModel, textAreaSize, configVersion, density, readBookConfig,
+        screenModel,
+        textAreaSize,
+        configVersion,
+        density,
+        readBookConfig,
+        currentBook?.config?.imageStyle,
     ) {
         val textArea = textAreaSize ?: return@LaunchedEffect
         screenModel.viewModel.updateLayoutConfig(
             buildLayoutConfig(
-                textArea, density, readBookConfig, screenModel.viewModel.pageAnim
+                textArea,
+                density,
+                readBookConfig,
+                screenModel.viewModel.pageAnim,
+                currentBook?.config?.imageStyle,
             )
         )
     }
     // endregion
 
-    // 目标与定位一起交模型: 换内容/同内容新定位/同内容无定位由模型按冻结内容键分类,
-    // 定位统一在目标目录提交后才施加 (未就绪时只暂存最新一次)。
+    // 目标与定位一起交模型: 换内容/同内容新定位/同内容无定位由模型按内容身份分类,
+    // 定位统一在目标会话目录提交后才按章址施加 (未就绪时只暂存最新一次)。
     // textAreaSize 首次可用后才交: 首排必用实测视口 (杜绝默认视口先排版再整章重排);
     // 门槛按可用性做 key, 窗口 resize 只改尺寸本身, 不重发目标/定位。
-    val contentKey = route.book.contentKey
     val textAreaReady = textAreaSize != null
-    LaunchedEffect(
-        contentKey, route.chapterIndex, route.chapterPos,
-        route.tocChapterIndex, route.tocChapterPos, textAreaReady,
-    ) {
-        if (!textAreaReady) return@LaunchedEffect
+    suspend fun accept(r: AppRoute.Reader) {
         screenModel.acceptRouteContent(
-            book = book,
-            key = contentKey,
-            chapterIndex = route.tocChapterIndex ?: route.chapterIndex,
-            chapterPos = route.tocChapterPos ?: route.chapterPos,
-            isSearchBook = route.book is BookRef.Search,
-            tocChapter = route.tocChapterIndex != null,
+            ref = r.book,
+            chapterIndex = r.chapterIndex,
+            chapterPos = r.chapterPos,
+            tocSelection = r.tocSelection,
         )
+    }
+    // 首次已接纳过的模型不重放: 只在本模型第一次组合完成时交初始路由, 之后只消费真实复用
+    // 导航 (进程重建后 @Transient 目录选章自然丢弃, 不重放上次点击)。
+    LaunchedEffect(textAreaReady, screenModel) {
+        if (!textAreaReady) return@LaunchedEffect
+        if (!screenModel.hasAcceptedRouteContent) accept(route)
+        navigator.newIntentsFor(entry.id).collect { intent ->
+            (intent as? AppRoute.Reader)?.let { accept(it) }
+        }
+    }
+
+    // 换源/本地书重新定位后书籍身份变化: 更新本 entry 的冷恢复种子 (保持转场/entryId,
+    // 不发新导航)。只按内容身份变化触发, 元数据/进度变化不重写种子。
+    var seededBookKey by remember(entry.id) { mutableStateOf<BookContentKey?>(null) }
+    LaunchedEffect(screenModel, entry.id) {
+        screenModel.viewModel.book.collect { book ->
+            if (book == null) return@collect
+            val key = BookContentKey(book.bookUrl, book.origin)
+            if (key == seededBookKey) return@collect
+            seededBookKey = key
+            // 种子用副本: 引擎工作副本会继续被进度/配置改写, 不能让路由快照与它别名
+            navigator.updateBookRef(entry.id, book.sessionCopy().toRouteRef())
+        }
     }
 
     // 界面状态按**当前菜单控制器实例**建立: 绑定换了就是新的一份, 不回用旧宿主的菜单状态
@@ -384,9 +409,7 @@ fun ReaderRoute(
     val keyFocusRequester = remember { FocusRequester() }
     LaunchedEffect(entry.id) {
         navigator.backStack.collect { stack ->
-            if (stack.lastOrNull()?.id == entry.id) {
-                runCatching { keyFocusRequester.requestFocus() }
-            }
+            if (stack.lastOrNull()?.id == entry.id) ignoreError { keyFocusRequester.requestFocus() }
         }
     }
     // 菜单按钮是 clickable，非触摸输入模式下点击会夺焦；收起菜单后要把焦点收回。
@@ -402,7 +425,7 @@ fun ReaderRoute(
                 screenModel.underlineBubble != null,
             )
         }.collect { (_, visible, bubbleVisible) ->
-            if (!visible && !bubbleVisible) runCatching { keyFocusRequester.requestFocus() }
+            if (!visible && !bubbleVisible) ignoreError { keyFocusRequester.requestFocus() }
         }
     }
 
@@ -425,24 +448,43 @@ fun ReaderRoute(
     // 过期值；body 在按键时刻执行必然读到最新值，故 enabled 只做响应式栈顶判定。
     // 弹框/toast 文案在组合期预取 (onBack 非 @Composable 不能 stringResource)。
     val readAloudPauseText = stringResource(Res.string.read_aloud_pause)
-    val currentBook by screenModel.viewModel.book.collectAsState()
-    // 取消入架时的移出确认 (可删源本地书带勾选, 与详情页下架共用同一套)
-    var shelfDeleteRequest by remember { mutableStateOf<ShelfDeleteRequest?>(null) }
-    // 取消入架: 本地书先按需选是否删源文件再移出; 网文/远端视频书/目录书没有可删的本地源文件, 只移出记录
-    val removeFromShelfAndExit: (Book) -> Unit = { target ->
-        if (target.isLocal && !target.isRemoteVideo && !target.isMediaDirBook) {
-            shelfDeleteRequest = startShelfDelete(target) { navigator.pop() }
-        } else {
-            screenModel.viewModel.removeFromBookshelf { navigator.pop() }
+    var unshelvedExitBusy by remember { mutableStateOf(false) }
+
+    val handleReaderExit: () -> Unit = {
+        if (!unshelvedExitBusy) {
+            val readBookPlatform = ReadBookPlatforms.get()
+            if (readBookPlatform.isReadAloudRun && !readBookPlatform.isReadAloudPause) {
+                readBookPlatform.pauseReadAloud()
+                Toasters.get().toast(readAloudPauseText)
+            } else if (menuController.state.autoPage) {
+                provider.autoPageStop(screenModel)
+            } else {
+                val book = screenModel.currentBook
+                if (book != null && book.isNotShelf) {
+                    if (AppConfigProviders.get().showAddToShelfAlert) {
+                        screenModel.postDialogEvent(ReaderDialogEvent.AddToShelfConfirm)
+                    } else {
+                        unshelvedExitBusy = true
+                        book.sessionCopy().discardUnshelvedAndExit(
+                            navigator = navigator,
+                            onBeforeExit = { screenModel.viewModel.clearDiscardedCurrentBook(book.bookUrl) },
+                            onFinished = { unshelvedExitBusy = false },
+                        )
+                    }
+                } else {
+                    exitRoute(navigator)
+                }
+            }
         }
     }
+
+    SideEffect {
+        (menuController.state as? BaseReadMenuState)?.onExitRequest = handleReaderExit
+    }
+
     AppBackHandler(enabled = isTopEntry) {
+        if (unshelvedExitBusy) return@AppBackHandler
         // ⓪ 选区/图片菜单显示中: 返回键先取消选择 + 同步关平台浮动菜单, 不退出阅读页
-        // (对照原版 textActionMenu 显示时 BACK 先 dismiss 菜单)。此前缺这一段, BACK 直接
-        // navigator.pop() 整页出栈, 鸿蒙 ArkTS 叠层菜单要等退场动画结束 onDispose→onExit
-        // 才被隐藏, 表现为"返回后动画播完菜单才关"。同步直调平台关菜单的理由同
-        // onDismissTextActionMenu (isActive 下降沿 → selectionDismissed 事件链兜底仍在);
-        // 判定口径与 ReadViewComposable 手势层一致 (isActive || imageMenuShowing)。
         if (screenModel.selection.isActive || screenModel.selection.imageMenuShowing) {
             provider.dismissTextActionMenu(screenModel)
             screenModel.selection.cancel()
@@ -459,24 +501,7 @@ fun ReaderRoute(
             screenModel.restoreLastBookProcess()
             return@AppBackHandler
         }
-        // ② 朗读暂停 (原版: BaseReadAloudService.isPlay() = isRun && !pause, 暂停态不重复触发)
-        val readBookPlatform = ReadBookPlatforms.get()
-        if (readBookPlatform.isReadAloudRun && !readBookPlatform.isReadAloudPause) {
-            readBookPlatform.pauseReadAloud()
-            Toasters.get().toast(readAloudPauseText)
-            return@AppBackHandler
-        }
-        // ④ 自动翻页停止 (原版: isAutoPage → autoPageStop)
-        if (menuController.state.autoPage) {
-            provider.autoPageStop(screenModel)
-            return@AppBackHandler
-        }
-        // 未入架书退出确认 (原版 finish 的"加入书架"确认框，语义见上方注释)
-        if (currentBook?.isNotShelf == true && AppConfigProviders.get().showAddToShelfAlert) {
-            screenModel.postDialogEvent(ReaderDialogEvent.AddToShelfConfirm)
-        } else {
-            navigator.pop()
-        }
+        handleReaderExit()
     }
     // 方向键 (用户拍板 2026-08): 阅读键盘只保留方向键, PageUp/PageDown/Space 不再绑定;
     // 键位随翻页方向自适应——左右翻页模式 ←/→=翻页、↑/↓=章节切换;
@@ -662,7 +687,7 @@ fun ReaderRoute(
         // 请求重载目录 (对照 app 端 loadChapterList → viewModel.loadChapterList(book))
         launch {
             ReadBookEvents.loadChapterList.collect { book ->
-                screenModel.viewModel.loadChapterList(book)
+                screenModel.viewModel.loadChapterList(book, charset = book.charset)
             }
         }
         // 页内选区已消失 → 平台收起浮动文本操作菜单 (对照旧 onCancelSelect → textActionMenu.dismiss;
@@ -754,11 +779,6 @@ fun ReaderRoute(
     LaunchedEffect(screenModel, entry.id) {
         navigator.resultsFor(entry.id).collect { result ->
             when (result.key) {
-                RouteResults.TOC -> {
-                    val payload = result.payload as? RouteResultPayload.Toc ?: return@collect
-                    screenModel.openChapter(payload.chapterIndex, payload.chapterPos)
-                }
-
                 RouteResults.CHANGE_SOURCE -> {
                     val payload =
                         result.payload as? RouteResultPayload.ChangeSource ?: return@collect
@@ -773,7 +793,8 @@ fun ReaderRoute(
                     val source =
                         (result.payload as? RouteResultPayload.BookSourceEdit)?.source
                             ?: return@collect
-                    // 直接采用回传的已保存对象 (不再按 origin 查库)
+                    // 换源弹窗也能编辑候选书源，只有当前书源的回执可更新阅读器。
+                    if (source.bookSourceUrl != screenModel.currentBook?.origin) return@collect
                     screenModel.viewModel.upBookSource(source)
                     menuController.state.refresh()
                 }
@@ -792,18 +813,8 @@ fun ReaderRoute(
                     val payload = result.payload as? RouteResultPayload.ChangeChapterContent
                         ?: return@collect
                     val book = screenModel.currentBook ?: return@collect
-                    val chapter = screenModel.currentChapter ?: withContext(IoDispatcher) {
-                        AppDbProviders.get().bookChapterDao.getChapter(
-                            book.bookUrl,
-                            screenModel.viewModel.durChapterIndex.value,
-                        )
-                    } ?: return@collect
-                    scope.launch {
-                        runCatching {
-                            BookStorageProviders.get().saveText(book, chapter, payload.content)
-                        }
-                        screenModel.viewModel.refreshCurrentChapter()
-                    }
+                    val chapter = screenModel.currentChapter ?: return@collect
+                    screenModel.viewModel.saveContent(book, chapter, payload.content)
                 }
 
                 RouteResults.SEARCH_CONTENT -> {
@@ -898,26 +909,34 @@ fun ReaderRoute(
         }
 
         is ReaderDialogEvent.AddToShelfConfirm -> {
-            // 未入架书退出确认 (对照原版 BaseReadActivity.finish 的 alert：
-            // 确定=入架后不退出留在阅读界面；取消=删除后退出；点外部关闭留在阅读页)
             val book = screenModel.currentBook
             if (book == null) {
                 closeDialog()
             } else {
-                AppAlertDialog(
+                UnshelvedBookExitDialog(
+                    bookName = book.name,
+                    busy = unshelvedExitBusy,
                     onDismissRequest = { closeDialog() },
-                    title = stringResource(Res.string.add_to_bookshelf),
-                    message = stringResource(Res.string.check_add_bookshelf, book.name),
-                    okButton = AlertButton(stringResource(Res.string.ok)) {
-                        // 入架成功后才关弹框：toggleBookshelfCore 原地清掉 book.type 的 notShelf 位，
-                        // 关弹框触发重组使 AppBackHandler.enabled 重求值为 false，下次返回直接退出不再弹框
-                        screenModel.viewModel.addToBookshelf {
-                            closeDialog()
+                    onAddToShelf = {
+                        unshelvedExitBusy = true
+                        book.sessionCopy().addUnshelvedToShelf(
+                            scope = scope,
+                            chapters = screenModel.viewModel.chapterList.value,
+                        ) { ok ->
+                            unshelvedExitBusy = false
+                            if (ok) closeDialog()
                         }
                     },
-                    cancelButton = AlertButton(stringResource(Res.string.cancel)) {
-                        closeDialog()
-                        removeFromShelfAndExit(book)
+                    onCancelExit = {
+                        unshelvedExitBusy = true
+                        book.sessionCopy().discardUnshelvedAndExit(
+                            navigator = navigator,
+                            onBeforeExit = {
+                                screenModel.viewModel.clearDiscardedCurrentBook(book.bookUrl)
+                                closeDialog()
+                            },
+                            onFinished = { unshelvedExitBusy = false },
+                        )
                     },
                 )
             }
@@ -929,8 +948,13 @@ fun ReaderRoute(
                 showDelete = false,
                 onConfirm = { updated ->
                     scope.launch {
-                        runCatching {
+                        try {
                             AppDbProviders.get().bookmarkDao.insert(updated)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            AppLog.put("保存书签失败\n${e.message}", e)
+                            Toasters.get().toast("保存书签失败: ${e.message ?: e}")
                         }
                     }
                     closeDialog()
@@ -939,51 +963,71 @@ fun ReaderRoute(
             )
         }
 
-        is ReaderDialogEvent.EditContent -> {
-            val chapter = screenModel.currentChapter
-            ContentEditDialog(
-                chapterName = chapter?.title ?: "",
-                // 正文由 contentLoader 异步加载当前章节全文 (对照原版 ContentEditViewModel.initContent);
-                // 传空占位, 加载中由对话框内转圈覆盖 —— 不再用当前页文本 (curTextPage) 当整章正文
-                content = "",
-                contentLoader = { reset -> screenModel.loadChapterFullText(reset) },
-                onSubmit = { edited ->
-                    val book = screenModel.viewModel.book.value
-                    if (book != null && chapter != null) {
-                        scope.launch {
-                            // 缓存写入是同步文件 IO, 切 IO 线程 (对照原版 save() 在 Coroutine.async 中执行)
-                            runCatching {
-                                withContext(IoDispatcher) {
-                                    BookStorageProviders.get().saveText(book, chapter, edited)
+        // 编辑正文与章节换源共用打开时固定的书与章址目标；改题成功后仅替换该章的最新副本
+        is ReaderDialogEvent.EditContent, is ReaderDialogEvent.ChangeChapterSource -> {
+            var target by remember(panel.token) {
+                val book = screenModel.currentBook
+                val chapter = screenModel.currentChapter
+                mutableStateOf(if (book != null && chapter != null) book to chapter else null)
+            }
+            val currentTarget = target
+            if (currentTarget == null) {
+                LaunchedEffect(panel.token) { closeDialog() }
+            } else {
+                val (book, chapter) = currentTarget
+                if (event is ReaderDialogEvent.EditContent) {
+                    ContentEditDialog(
+                        chapterName = chapter.title,
+                        // 正文由 contentLoader 异步加载打开时固定章节全文 (对照原版 ContentEditViewModel.initContent);
+                        // 传空占位, 加载中由对话框内转圈覆盖 —— 不再用当前页文本 (curTextPage) 当整章正文
+                        content = "",
+                        contentLoader = { reset ->
+                            screenModel.loadChapterFullText(book, chapter, reset)
+                        },
+                        onSubmit = { edited ->
+                            // 正文保存与重载均归当前阅读模型；对话框自身调用 onDismiss 关闭
+                            screenModel.viewModel.saveContent(book, chapter, edited)
+                        },
+                        onDismiss = { closeDialog() },
+                        // 重置: 正文重拉完成后按打开时固定目标重载 (保位置, 不跳回旧章)
+                        onReset = {
+                            screenModel.viewModel.reloadChapter(book, chapter)
+                        },
+                        // 标题栏点击改章节标题: 仅在架书提供, 按固定书/章更新单列, 目录由 Room 观察刷新
+                        onRenameChapter = if (book.isNotShelf) {
+                            null
+                        } else {
+                            { newTitle: String ->
+                                screenModel.viewModel.renameChapter(book, chapter, newTitle) { renamed ->
+                                    // 保持初始书与章址固定, 改题成功后只替换该章的最新副本
+                                    target = book to renamed
                                 }
-
                             }
-                            // 保存后从缓存重载当前章 (对照原版 save() → ReadBook.loadContent:
-                            // 不清缓存, 阅读器直接显示编辑后的正文; 不能用 refreshCurrentChapter,
-                            // 它会 delContent 删掉刚保存的内容再重新下载)。keepScrollOffset 保留滚动偏移
-                            screenModel.viewModel.loadChapter(
-                                screenModel.viewModel.durChapterIndex.value,
-                                keepScrollOffset = true,
-                            )
-                        }
-                    }
-                    closeDialog()
-                },
-                onDismiss = { closeDialog() },
-                // 重置: 正文重拉完成后刷新阅读器 (对照原版 menu_reset 回调里 ReadBook.loadContent:
-                // 此时新缓存已就绪, loadChapter 从缓存装载, 不重复下载; keepScrollOffset 保留滚动偏移)
-                onReset = {
-                    screenModel.viewModel.loadChapter(
-                        screenModel.viewModel.durChapterIndex.value,
-                        keepScrollOffset = true,
+                        },
                     )
-                },
-                // 标题栏点击改章节标题 (对照原版 ContentEditDialog.editTitle: 落库 + 重载)
-                onRenameChapter = { newTitle ->
-                    val index = screenModel.viewModel.durChapterIndex.value
-                    screenModel.viewModel.renameChapter(index, newTitle)
-                },
-            )
+                } else {
+                    ChangeChapterSourceDialogHost(
+                        book = book,
+                        chapterIndex = chapter.index,
+                        chapterTitle = chapter.title,
+                        onChapterChanged = { content ->
+                            // 沿用打开时固定书/章保存, 弹窗自身调用 onDismiss, 不再删除刚写正文
+                            screenModel.viewModel.saveContent(book, chapter, content)
+                        },
+                        onSourceChanged = { source, newBook, toc ->
+                            screenModel.changeTo(source, newBook, toc)
+                        },
+                        onEditSource = { origin ->
+                            navigator.push(
+                                AppRoute.BookSourceEdit(origin),
+                                RouteResults.BOOK_SOURCE_EDIT
+                            )
+                        },
+                        onBookSourceManage = { navigator.push(AppRoute.BookSourceManage) },
+                        onDismiss = { closeDialog() },
+                    )
+                }
+            }
         }
 
         is ReaderDialogEvent.Log -> {
@@ -1065,6 +1109,9 @@ fun ReaderRoute(
                     currentType = AppConfigProviders.get().chineseConverterType,
                     onChanged = {
                         replacesModel.dispatch(EffectiveReplacesUiEvent.Init)
+                        // 正文处理参数变更走 LOAD_CONTENT 重新处理正文 (对照原版
+                        // EffectiveReplacesDialog 选择后 replaceRuleChanged → loadContent)
+                        ReadBookEvents.postConfig(ReadConfigChange.LOAD_CONTENT)
                     },
                     onDismiss = { showChineseConverter = false },
                 )
@@ -1075,6 +1122,9 @@ fun ReaderRoute(
         is ReaderDialogEvent.ReadAloudConfig -> {
             ReadAloudConfigDialogHost(
                 onDismiss = { closeDialog() },
+                onSaveReadConfig = { book, change ->
+                    screenModel.saveReadConfig(book, change)
+                },
             )
         }
 
@@ -1150,14 +1200,15 @@ fun ReaderRoute(
                 TocDialogHost(
                     book = book,
                     navigator = navigator,
-                    onOpenChapter = { _, index, pos, _ ->
+                    // 点击时只取章址，真正定位时再按会话最新目录解析。
+                    onOpenChapter = { chapter, index, pos, chapters ->
                         closeDialog()
-                        screenModel.openChapter(index, pos)
+                        screenModel.openChapterFromToc(chapters, index, pos, chapter?.url)
                     },
-                    onTocRegexChanged = { tocBook, _ ->
-                        // 对照原版 ReadBookActivity.onTocRegexDialogResult: 规则已写入 book.tocUrl,
-                        // 阅读页按新规则重载目录 (本地 txt 重新解析)
-                        screenModel.viewModel.loadChapterList(tocBook)
+                    onTocRegexChanged = { _, _ ->
+                        // TXT 目录规则已由会话解析一次并提交; 阅读页仅重排 (目录变化由
+                        // 会话 state 观察对齐活动章并更新滑窗), 不再二次重拉目录
+                        screenModel.viewModel.onTocRuleApplied()
                     },
                     onDismiss = { closeDialog() },
                 )
@@ -1190,55 +1241,23 @@ fun ReaderRoute(
             }
         }
 
-        // 章节换源 (对照原版 换源图标长按 → ChangeChapterSourceDialog 全高底部弹窗)
-        is ReaderDialogEvent.ChangeChapterSource -> {
-            val book = screenModel.currentBook
-            val chapter = screenModel.currentChapter
-            if (book != null && chapter != null) {
-                ChangeChapterSourceDialogHost(
-                    book = book,
-                    chapterIndex = chapter.index,
-                    chapterTitle = chapter.title,
-                    onChapterChanged = { content ->
-                        closeDialog()
-                        // 对照 RouteResults.CHANGE_CHAPTER_SOURCE: 落库 + 刷新当前章
-                        scope.launch {
-                            runCatching {
-                                BookStorageProviders.get().saveText(book, chapter, content)
-                            }
-                            screenModel.viewModel.refreshCurrentChapter()
-                        }
-                    },
-                    onSourceChanged = { source, newBook, toc ->
-                        closeDialog()
-                        screenModel.changeTo(source, newBook, toc)
-                    },
-                    onEditSource = { origin ->
-                        navigator.push(
-                            AppRoute.BookSourceEdit(origin),
-                            RouteResults.BOOK_SOURCE_EDIT
-                        )
-                    },
-                    onBookSourceManage = { navigator.push(AppRoute.BookSourceManage) },
-                    onDismiss = { closeDialog() },
-                )
-            } else {
-                LaunchedEffect(screenModel) { closeDialog() }
-            }
-        }
-
         // 模拟追读配置 (对照原版 menu_simulated_reading → showSimulatedReading)
         is ReaderDialogEvent.SimulatedReading -> {
             val book = screenModel.currentBook
             if (book != null) {
+                val draft = remember(book.bookUrl, book.origin) { book.sessionCopy() }
                 SimulatedReadingDialog(
-                    book = book,
+                    book = draft,
                     onApply = {
                         closeDialog()
                         scope.launch {
-                            runCatching { updateBookPreservingProgress(book) }
-                            // 对照 app 端 book.save() + viewModel.initData: 落库后重装使模拟章节总数生效
-                            screenModel.initBook(book, book.durChapterIndex)
+                            val saved = screenModel.saveReadConfig(draft) { config ->
+                                config.startDate = draft.config.startDate
+                                config.readSimulating = draft.config.readSimulating
+                                config.startChapter = draft.config.startChapter
+                                config.dailyChapters = draft.config.dailyChapters
+                            } ?: return@launch
+                            screenModel.initBook(saved, screenModel.viewModel.durChapterIndex.value)
                         }
                     },
                     onDismiss = { closeDialog() },
@@ -1256,17 +1275,24 @@ fun ReaderRoute(
                     book = book,
                     onApply = { imageStyle ->
                         closeDialog()
-                        book.config.imageStyle = imageStyle
                         scope.launch {
-                            runCatching { updateBookPreservingProgress(book) }
+                            screenModel.saveReadConfig(book) { it.imageStyle = imageStyle } ?: return@launch
+                            screenModel.currentBook?.config?.imageStyle = imageStyle
                             // 图片样式影响 `ReadBook.pageAnim()` 的滚动→覆盖降级：切入 SINGLE 会降级，
                             // 从 SINGLE 切出会恢复滚动，两个方向都得重建翻页委托。原版只在
                             // `imageStyle == SINGLE` 时调 upPageAnim，切出时委托会停在覆盖不回滚动，此处不对齐。
+                            // PAGE_ANIM 同时触发排版配置重算（图片样式纳入 LayoutConfig），
+                            // 按当前窗口从处理缓存重排（保偏移）。
                             ReadBookEvents.postConfig(ReadConfigChange.PAGE_ANIM)
-                            // 对照原版 menu_image_style → ReadBook.loadContent(false): 保偏移
-                            screenModel.viewModel.loadChapter(
-                                screenModel.viewModel.durChapterIndex.value,
-                                keepScrollOffset = true,
+                            val textArea = textAreaSize ?: return@launch
+                            screenModel.viewModel.updateLayoutConfig(
+                                buildLayoutConfig(
+                                    textArea,
+                                    density,
+                                    readBookConfig,
+                                    screenModel.viewModel.pageAnim,
+                                    imageStyle,
+                                ),
                             )
                         }
                     },
@@ -1288,7 +1314,7 @@ fun ReaderRoute(
                         // 对话框给出的是章节号, 下标从 0 起 (start-1/end-1); 结束章节的 clamp
                         // 由缓存服务负责 (CacheBookService.addDownloadData / 各端启动器)
                         ServiceLaunchers.get()
-                            .startCacheBookService(book.bookUrl, start - 1, end - 1)
+                            .startCacheBookService(book.bookUrl, start - 1, end - 1, book.origin)
                     },
                     onDismiss = { closeDialog() },
                 )
@@ -1338,16 +1364,6 @@ fun ReaderRoute(
     }
     // endregion
 
-    // 移出书架确认框 (可删源本地书带"删除源文件"勾选)
-    ShelfDeleteConfirmDialog(
-        request = shelfDeleteRequest,
-        onConfirm = { target, deleteOriginal ->
-            shelfDeleteRequest = null
-            // 勾选值已定: 交平台移出记录 + 按勾选删源文件, 完成后退出阅读页
-            confirmShelfDelete(target, deleteOriginal) { navigator.pop() }
-        },
-        onDismiss = { shelfDeleteRequest = null },
-    )
 }
 
 /**
@@ -1449,6 +1465,7 @@ private fun buildLayoutConfig(
     density: Density,
     config: ReadBookConfigShared,
     @PageAnim.Anim pageAnim: Int,
+    imageStyle: String?,
 ): ReadBookViewModelShared.LayoutConfig = with(density) {
     val textSizePx = config.textSize.sp.toPx()
     // 平板/横屏双页（对照原版 ChapterProvider.upLayout 的 doublePageHorizontal 分支）：
@@ -1493,14 +1510,9 @@ private fun buildLayoutConfig(
         titleMode = config.titleMode,
         // 度量侧字体与 ReaderDrawStyle 的 loadReaderFontFamily 同一路径，避免度量/绘制不同字体
         textFontPath = config.textFont,
+        // FULL / DEFAULT 模式图片最大宽限制在 600dp（手机竖屏通常 <600dp 无影响，平板/桌面避免拉成海报墙）
+        maxImageWidthPx = 600.dp.roundToPx(),
+        cssPixelScale = this.density,
+        imageStyle = imageStyle,
     )
-}
-
-/** 整行保存阅读器内的书籍配置时, 用同事务读到的最新进度覆盖内存快照的进度字段。 */
-private suspend fun updateBookPreservingProgress(book: Book) {
-    val appDb = AppDbProviders.get()
-    appDb.runInTransactionSuspending {
-        appDb.bookDao.getBook(book.bookUrl)?.let { book.copyProgressFrom(it) }
-        appDb.bookDao.update(book)
-    }
 }

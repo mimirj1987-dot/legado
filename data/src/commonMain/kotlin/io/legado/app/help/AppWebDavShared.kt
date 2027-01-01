@@ -1,11 +1,13 @@
 package io.legado.app.help
 
 import io.legado.app.constant.AppLog
+import io.legado.app.constant.AppPattern
 import io.legado.app.constant.BookType
 import io.legado.app.constant.PreferKey
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookProgress
+import io.legado.app.exception.DuplicateBookException
 import io.legado.app.exception.InvalidBooksDirException
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.AppWebDavShared.DEFAULT_WEB_DAV_URL
@@ -16,6 +18,9 @@ import io.legado.app.help.AppWebDavShared.rootWebDavUrl
 import io.legado.app.help.AppWebDavShared.upConfig
 import io.legado.app.help.AppWebDavShared.uploadBookProgress
 import io.legado.app.help.book.LocalBookLocators
+import io.legado.app.help.book.isNotShelf
+import io.legado.app.model.session.BookSessionStore
+import io.legado.app.model.session.sessionCopy
 import io.legado.app.help.book.getRemoteUrl
 import io.legado.app.help.book.requireBookSaveDir
 import io.legado.app.model.fileBook.FileBookProviders
@@ -31,21 +36,27 @@ import io.legado.app.help.i18n.AppStringKey
 import io.legado.app.help.i18n.appString
 import io.legado.app.help.storage.BackupFileOps
 import io.legado.app.help.storage.BackupShared
+import io.legado.app.help.storage.backupDeviceSuffix
+import io.legado.app.help.storage.backupZipFileNameRegex
 import io.legado.app.help.storage.DataStorageProviders
+import io.legado.app.help.storage.RestoreMode
+import io.legado.app.help.storage.RestoreShared
 import io.legado.app.lib.webdav.Authorization
 import io.legado.app.lib.webdav.WebDav
 import io.legado.app.lib.webdav.WebDavAuthProvider
 import io.legado.app.lib.webdav.WebDavException
 import io.legado.app.lib.webdav.WebDavFile
 import io.legado.app.lib.webdav.isRequestUrlInScope
+import io.legado.app.lib.webdav.serverAuthProvider
 import io.legado.app.model.analyzeRule.AnalyzeUrlCore
-import io.legado.app.model.analyzeRule.CustomUrl
+import io.legado.app.model.fileBook.FileBookRemoteImportShared
 import io.legado.app.utils.AlphanumComparator
 import io.legado.app.utils.GSON
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import io.legado.app.utils.fromJsonObject
 import io.legado.app.utils.isJson
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.isNetworkAvailable
 import io.legado.app.utils.normalizeFileName
 import io.legado.app.utils.replaceReservedChar
@@ -58,6 +69,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.concurrent.Volatile
 import kotlin.coroutines.cancellation.CancellationException
 
 /**
@@ -106,6 +118,7 @@ object AppWebDavShared {
     private const val BG_SUB_DIR = "background/"
 
     /** 当前认证信息, null 表示未初始化 / 认证失败。 */
+    @Volatile
     var authorization: Authorization? = null
         private set
 
@@ -119,15 +132,16 @@ object AppWebDavShared {
     private val reloadScope = screenModelScope("WebDav 凭据重建", Dispatchers.Default)
 
     /**
-     * 重建串行化。
-     *
-     * [upConfig] 先读偏好、末尾写回 [authorization]。串行后最后一次重建读到的必定是最新偏好,
-     * 不会被先启动、后完成的旧配置覆盖。
+     * 认证串行化: [upConfig]、[reloadAuthorization] 与按需只读认证共用。
+     * 串行后最后一次重建读到的必定是最新偏好, 不会被先启动、后完成的旧配置覆盖。
      */
     private val reloadMutex = Mutex()
 
     /** WebDav 配置批次的窄锁: 恢复写入与 [configSnapshot] 读取共用, 不涉及其它偏好。 */
     private val configBatchLock = SynchronizedObject()
+
+    /** 云端书籍自动探测入架互斥: 同一时间只跑一轮。 */
+    private val syncBooksMutex = Mutex()
 
     /** 配置是否就绪 (账号 + 密码均非空且 [upConfig] 成功)。 */
     val isOk: Boolean get() = authorization != null
@@ -192,6 +206,32 @@ object AppWebDavShared {
     fun webDavForPath(path: String): WebDav? =
         if (AnalyzeUrlCore(path).serverID != null) WebDav.fromPath(path)
         else webDavForDefaultConfig(path)
+
+    /** 按路径取客户端；默认服务器首次访问前补一次只读配置认证 (不建目录), 随后复用 [webDavForDefaultConfig]。 */
+    suspend fun webDavForPathAwait(path: String): WebDav? {
+        val serverId = AnalyzeUrlCore(path).serverID
+        if (serverId != null) {
+            val config = AppDbProviders.get().serverDao.get(serverId)?.getWebDavConfig()
+                ?: throw WebDavException("Unexpected WebDav Authorization")
+            return WebDav(path, Authorization(config), serverAuthProvider(serverId))
+        }
+        if (authorization == null) {
+            try {
+                reloadMutex.withLock {
+                    if (authorization != null) return@withLock
+                    val snapshot = configSnapshot()
+                    if (snapshot.account.isEmpty() || snapshot.password.isEmpty()) return@withLock
+                    val mAuthorization = Authorization(snapshot.account, snapshot.password)
+                    checkCredentials(snapshot.rootUrl, mAuthorization)
+                    if (snapshot.isCurrent) authorization = mAuthorization
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+        }
+        return webDavForDefaultConfig(path)
+    }
 
     /**
      * 一次配置快照 (账号 + 密码 + 根地址)。
@@ -352,26 +392,45 @@ object AppWebDavShared {
      * 刷新配置 + 校验认证 + 确保子目录存在。
      *
      * 与 app 端 [io.legado.app.help.AppWebDav.upConfig] 行为一致:
-     * - account / password 任一为空直接跳过 (authorization = null)
+     * - account / password 任一为空直接跳过 (仅当前配置时清空已有凭据)
      * - 校验失败抛 [WebDavException] (由调用方 toast, 与原版 checkAuthorization 内 toast 等价)
      * - 校验成功确保 root / bookProgress / exports / bg 4 个子目录存在
      *
      * 账号/密码/根地址在开始时取一次快照: 建目录要发多次请求, 期间配置被改
      * 就不发布这份凭据 (否则迟到的旧凭据会压掉新配置)。
+     * 与凭据重建共用 [reloadMutex] 串行; 校验前不预清 [authorization], 仅在当前配置
+     * 校验失败或配置为空时清空, 避免打断同批正常请求。
      */
     @Throws(WebDavException::class, CancellationException::class)
     suspend fun upConfig() {
-        authorization = null
-        val snapshot = configSnapshot()
-        if (snapshot.account.isEmpty() || snapshot.password.isEmpty()) return
-        val mAuthorization = Authorization(snapshot.account, snapshot.password)
-        checkCredentials(snapshot.rootUrl, mAuthorization)
-        // 四个目录逐个确保, 不因前一个失败而跳过后面的。失败与凭据本身无关 (断网/无权限等), 不报错。
-        val rootUrl = snapshot.rootUrl
-        listOf(rootUrl, "$rootUrl$PROGRESS_SUB_DIR", "$rootUrl$EXPORTS_SUB_DIR", "$rootUrl$BG_SUB_DIR")
-            .forEach { WebDav(it, mAuthorization).makeAsDir() }
-        if (!snapshot.isCurrent) return
-        authorization = mAuthorization
+        reloadMutex.withLock {
+            val snapshot = configSnapshot()
+            if (snapshot.account.isEmpty() || snapshot.password.isEmpty()) {
+                if (snapshot.isCurrent) authorization = null
+                return@withLock
+            }
+            val mAuthorization = Authorization(snapshot.account, snapshot.password)
+            try {
+                checkCredentials(snapshot.rootUrl, mAuthorization)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (snapshot.isCurrent) authorization = null
+                throw e
+            }
+            // 四个目录逐个确保, 不因前一个失败而跳过后面的。失败与凭据本身无关 (断网/无权限等), 不报错。
+            val rootUrl = snapshot.rootUrl
+            listOf(rootUrl, "$rootUrl$PROGRESS_SUB_DIR", "$rootUrl$EXPORTS_SUB_DIR", "$rootUrl$BG_SUB_DIR")
+                .forEach { WebDav(it, mAuthorization).makeAsDir() }
+            if (!snapshot.isCurrent) return@withLock
+            val current = authorization
+            if (current == null ||
+                current.username != snapshot.account ||
+                current.password != snapshot.password
+            ) {
+                authorization = mAuthorization
+            }
+        }
     }
 
     /**
@@ -416,13 +475,13 @@ object AppWebDavShared {
      * @param name 备份文件名 (相对 [rootWebDavUrl])
      */
     @Throws(WebDavException::class, CancellationException::class)
-    suspend fun restoreWebDav(name: String) {
+    suspend fun restoreWebDav(name: String, mode: RestoreMode = RestoreMode.MERGE) {
         val auth = authorization ?: return
         val webDav = WebDav(rootWebDavUrl + name, auth, dynamicAuth)
         webDav.downloadTo(BackupShared.zipFilePath, true)
         BackupFileOps.delete(BackupShared.backupPath)
         BackupFileOps.unZipToPath(BackupShared.zipFilePath, BackupShared.backupPath)
-        io.legado.app.help.storage.RestoreShared.restoreLocked(BackupShared.backupPath)
+        RestoreShared.restoreLocked(BackupShared.backupPath, mode)
     }
 
     /** 指定备份文件是否已存在云端 (用于增量备份判断)。 */
@@ -462,6 +521,56 @@ object AppWebDavShared {
         authorization?.let { auth ->
             val putUrl = "$rootWebDavUrl$fileName"
             WebDav(putUrl, auth, dynamicAuth).upload(BackupShared.zipFilePath)
+            pruneOldBackups(auth, fileName)
+        }
+    }
+
+    /**
+     * 上传成功后按 [PreferKey.webDavMaxBackupCount] 清理云端旧备份。
+     *
+     * 只在本次上传的 [fileName] 同设备后缀组内保留本次上传的 [fileName] 并补足排序最靠前的
+     * 其余份数 (其他设备备份不参与也不被删); 清理失败只记日志, 不让已成功的备份变成失败
+     * (取消仍原样传播)。
+     */
+    private suspend fun pruneOldBackups(auth: Authorization, fileName: String) {
+        try {
+            val maxCount = PreferenceProviders.get().getInt(PreferKey.webDavMaxBackupCount, 0)
+            if (maxCount <= 0) return
+            val suffix = backupDeviceSuffix(fileName)
+            val files = WebDav(rootWebDavUrl, auth, dynamicAuth).listFiles()
+                .filter {
+                    !it.isDir && backupZipFileNameRegex.matches(it.displayName) &&
+                        backupDeviceSuffix(it.displayName) == suffix
+                }
+                .sortedWith { a, b ->
+                    if (a.lastModify > 0 && b.lastModify > 0 && a.lastModify != b.lastModify) {
+                        b.lastModify.compareTo(a.lastModify)
+                    } else {
+                        AlphanumComparator.compare(b.displayName, a.displayName)
+                    }
+                }
+            val keep = LinkedHashSet<String>()
+            keep.add(fileName)
+            for (file in files) {
+                if (keep.size >= maxCount) break
+                keep.add(file.displayName)
+            }
+            for (file in files) {
+                if (file.displayName in keep) continue
+                try {
+                    WebDav(file.path, auth, dynamicAuth).delete()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    AppLog.put("清理旧WebDav备份失败: ${file.displayName}\n${e.message}", e)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            currentCoroutineContext().ensureActive()
+            AppLog.put("清理旧WebDav备份失败\n${e.message}", e)
         }
     }
 
@@ -509,7 +618,7 @@ object AppWebDavShared {
         if (!isNetworkAvailable()) return
         // app 端 AppWebDav 在 init 块里 upConfig, 本对象无 init, 首次导出时补一次认证
         if (authorization == null) {
-            runCatching { upConfig() }
+            ignoreError { upConfig() }
             currentCoroutineContext().ensureActive()
         }
         val auth = authorization ?: return
@@ -527,6 +636,10 @@ object AppWebDavShared {
      * 用 [LocalBookLocators] 取本地文件路径, 取不到时回退仓库现有的
      * [uploadLocalBook] 通道 (Android 实现自读 `content://` 流后按字节上传) —— 平台差异完全落在既有
      * expect/actual 内, 共享层不需要新的平台钩子。
+     *
+     * 上传成功后只更新**实际同书同来源**记录的 origin/lastCheckTime: 上传是网络操作,
+     * 期间书可能已被换源/删除或其他写入改动; 按最新行核实来源后只改这两列,
+     * 不用上传前快照整行覆盖并发字段。
      *
      * @param book 书籍实体 (须为本地书, 否则上传会失败报错)
      * @param serverID 远程服务器 ID (默认 null, 与 app 端 defaultBookWebDav 一致)
@@ -550,11 +663,12 @@ object AppWebDavShared {
             // content:// 等无文件系统路径的引用: 走既有平台通道 (Android 自读流后按字节上传)
             webDav.uploadLocalBook(book.bookUrl)
         }
-        book.origin = BookType.webDavTag + CustomUrl(putUrl)
-            .putAttribute("serverID", serverID)
-            .toString()
-        book.lastCheckTime = systemCurrentTimeMillis()
-        AppDbProviders.get().bookDao.update(book)
+        commitUploadedBook(book, putUrl, serverID)
+    }
+
+    /** 各端上传文件后只改同一记录的来源和检查时间，现有目录仍属于这个本地文件。 */
+    internal suspend fun commitUploadedBook(book: Book, putUrl: String, serverID: Long?) {
+        BookSessionStore.updateLocalOrigin(book, FileBookRemoteImportShared.remoteOrigin(putUrl, serverID))
     }
 
     /**
@@ -759,12 +873,17 @@ object AppWebDavShared {
         if (progress == null || progress.durChapterIndex < book.durChapterIndex ||
             (progress.durChapterIndex == book.durChapterIndex && progress.durChapterPos < book.durChapterPos)
         ) {
-            val fresh = AppDbProviders.get().bookDao.getBook(book.bookUrl) ?: book
+            val fresh = AppDbProviders.get().bookDao.getBook(book.bookUrl) ?: book.sessionCopy()
+            if (fresh.origin != book.origin || fresh.name != book.name || fresh.author != book.author) return
             val syncTimeBefore = fresh.syncTime
             uploadBookProgress(fresh, toast = manual, onSuccess = onUploadSuccess)
             if (fresh.syncTime != syncTimeBefore) {
-                book.syncTime = fresh.syncTime
-                AppDbProviders.get().bookDao.upSyncTime(fresh.bookUrl, fresh.syncTime)
+                if (book.origin == fresh.origin && book.name == fresh.name && book.author == fresh.author) {
+                    book.syncTime = fresh.syncTime
+                }
+                AppDbProviders.get().bookDao.upSyncTime(
+                    fresh.bookUrl, fresh.origin, fresh.name, fresh.author, fresh.syncTime,
+                )
             }
         } else if (progress.durChapterIndex > book.durChapterIndex ||
             progress.durChapterPos > book.durChapterPos
@@ -776,9 +895,78 @@ object AppWebDavShared {
     }
 
     /**
+     * 自动探测云端书籍 (WebDav `books/` 目录) 并入架。
+     *
+     * 开关 [PreferKey.syncWebDavBooks] 关闭、断网、未认证或上一轮未结束时直接返回。
+     * 每个候选按 origin / 文件名 / 书名+作者三路判重 (命中任一即跳过), 逐本导入;
+     * 单本失败只记日志并继续下一本。
+     */
+    suspend fun syncWebDavBooks() {
+        if (!PreferenceProviders.get().getBoolean(PreferKey.syncWebDavBooks, false)) return
+        if (!isNetworkAvailable()) return
+        val auth = authorization ?: return
+        if (!syncBooksMutex.tryLock()) return
+        try {
+            val bookDao = AppDbProviders.get().bookDao
+            val files = WebDav(exportsWebDavUrl, auth, dynamicAuth).listFiles()
+            var invalidBooksDirLogged = false
+            for (file in files) {
+                if (file.isDir) continue
+                val displayName = file.displayName
+                if (!AppPattern.bookFileRegex.matches(displayName) &&
+                    !AppPattern.archiveFileRegex.matches(displayName) &&
+                    !AppPattern.videoFileRegex.matches(displayName) &&
+                    !AppPattern.localAudioFileRegex.matches(displayName)
+                ) continue
+                val isVideo = AppPattern.videoFileRegex.matches(displayName)
+                try {
+                    val origin = FileBookRemoteImportShared.remoteOrigin(file.path, null)
+                    if (bookDao.getBook(origin) != null) continue
+                    if (!isVideo && bookDao.getBookByFile(displayName) != null) continue
+                    val (name, author) = if (isVideo ||
+                        AppPattern.localAudioFileRegex.matches(displayName) ||
+                        displayName.endsWith(".cbz", ignoreCase = true) ||
+                        displayName.endsWith(".epub", ignoreCase = true)
+                    ) {
+                        displayName.substringBeforeLast(".") to ""
+                    } else {
+                        FileBookProviders.get().analyzeNameAuthor(displayName)
+                    }
+                    if (bookDao.getBook(name, author) != null) continue
+                    FileBookRemoteImportShared.importRemoteBook(
+                        WebDav(file.path, auth, dynamicAuth),
+                        serverID = null,
+                        name = displayName,
+                        path = file.path,
+                        size = file.size,
+                        lastModify = file.lastModify,
+                        downloadFile = false,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: DuplicateBookException) {
+                    // 已入架 / 同名同作者冲突: 跳过
+                } catch (e: InvalidBooksDirException) {
+                    if (!invalidBooksDirLogged) {
+                        AppLog.put("同步云端书籍跳过: 未设置书籍保存位置\n${e.message}", e)
+                        invalidBooksDirLogged = true
+                    }
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    AppLog.put("同步云端书籍失败: $displayName\n${e.message}", e)
+                }
+            }
+        } finally {
+            syncBooksMutex.unlock()
+        }
+    }
+
+    /**
      * 拉取所有书籍进度并写回本地数据库 (仅当云端进度比本地新时更新)。
      *
      * 与 app 端 [io.legado.app.help.AppWebDav.downloadAllBookProgress] 同语义。
+     * 下载/解析在事务外; 写回前在同一事务内重读该书最新行, 用最新行判断同步时间与进度,
+     * 只 PATCH 同步进度五列, 不带旧快照整行覆盖 (不碰 pinned/分组/元数据)。
      */
     suspend fun downloadAllBookProgress() {
         val auth = authorization ?: return
@@ -787,7 +975,8 @@ object AppWebDavShared {
         val bookProgressFiles = WebDav(bookProgressUrl, auth, dynamicAuth).listFiles()
         val map = hashMapOf<String, WebDavFile>()
         bookProgressFiles.forEach { map[it.displayName] = it }
-        AppDbProviders.get().bookDao.all().forEach { book ->
+        val appDb = AppDbProviders.get()
+        appDb.bookDao.all().forEach { book ->
             val progressFileName = getProgressFileName(book.name, book.author)
             val webDavFile = map[progressFileName] ?: return@forEach
             if (webDavFile.lastModify <= book.syncTime) {
@@ -795,16 +984,26 @@ object AppWebDavShared {
                 return@forEach
             }
             getBookProgress(book)?.let { bookProgress ->
-                if (bookProgress.durChapterIndex > book.durChapterIndex
-                    || (bookProgress.durChapterIndex == book.durChapterIndex
-                        && bookProgress.durChapterPos > book.durChapterPos)
-                ) {
-                    book.durChapterIndex = bookProgress.durChapterIndex
-                    book.durChapterPos = bookProgress.durChapterPos
-                    book.durChapterTitle = bookProgress.durChapterTitle
-                    book.durChapterTime = bookProgress.durChapterTime
-                    book.syncTime = systemCurrentTimeMillis()
-                    AppDbProviders.get().bookDao.update(book)
+                appDb.runInTransactionSuspending {
+                    // 下载期间进度/来源可能又变了: 判断与写入以事务内最新行为准
+                    val latest = appDb.bookDao.getBook(book.bookUrl)
+                    if (latest != null && latest.origin == book.origin && !latest.isNotShelf &&
+                        latest.name == book.name && latest.author == book.author &&
+                        webDavFile.lastModify > latest.syncTime &&
+                        (bookProgress.durChapterIndex > latest.durChapterIndex
+                            || (bookProgress.durChapterIndex == latest.durChapterIndex
+                                && bookProgress.durChapterPos > latest.durChapterPos))
+                    ) {
+                        appDb.bookDao.patchSyncedProgress(
+                            bookUrl = latest.bookUrl,
+                            origin = latest.origin,
+                            index = bookProgress.durChapterIndex,
+                            pos = bookProgress.durChapterPos,
+                            title = bookProgress.durChapterTitle,
+                            time = bookProgress.durChapterTime,
+                            syncTime = systemCurrentTimeMillis(),
+                        )
+                    }
                 }
             }
         }

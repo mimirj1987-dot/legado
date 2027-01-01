@@ -2,6 +2,8 @@
 
 package io.legado.app.help.tts
 
+import io.legado.app.constant.PreferKey
+import io.legado.app.help.config.PreferenceProviders
 import kotlin.concurrent.Volatile
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
@@ -10,6 +12,7 @@ import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.ObjCSignatureOverride
 import kotlinx.cinterop.useContents
 import platform.AVFAudio.AVSpeechBoundary
+import platform.AVFAudio.AVSpeechSynthesisVoice
 import platform.AVFAudio.AVSpeechSynthesizer
 import platform.AVFAudio.AVSpeechSynthesizerDelegateProtocol
 import platform.AVFAudio.AVSpeechUtterance
@@ -47,6 +50,13 @@ import platform.darwin.NSObject
  *
  * 业务层 [SystemTtsEngine.speechRate] 范围 [0.5, 2.0] (与 [ReadAloudControllerShared] 对齐),
  * 映射公式: `avRate = speechRate * 0.5` (1.0x → 0.5 defaultRate, 2.0x → 1.0 maxRate)。
+ *
+ * # 语音选择
+ *
+ * 不再用 `AVSpeechSynthesisVoice(language:)` 按语言猜默认语音，而是通过
+ * `AVSpeechSynthesisVoice.speechVoices()` 枚举设备上所有已安装语音，由用户在 App 内
+ * 选中后把 `identifier` 持久化到 [PreferKey.ttsVoice]。播放时用该 identifier 构造具体
+ * 语音并赋给 `AVSpeechUtterance.voice`；未选择或语音已被卸载时回退系统默认。
  *
  * # 调用时机
  *
@@ -209,6 +219,50 @@ class IosSystemTtsEngine : SystemTtsEngine {
             rateMultiplier = value.coerceIn(0.5f, 2.0f)
         }
 
+    // ===== 系统语音枚举与选择 =====
+
+    override val supportsVoiceSelection: Boolean
+        get() = true
+
+    /**
+     * 用 `speechVoices()` 枚举设备上已安装的全部语音。
+     *
+     * 每次调用都实时枚举，用户从系统设置安装新语音包后无需重启即可在列表看到。
+     * 返回结果按语言、名称、identifier 排序，保证列表稳定；列表本身不缓存。
+     */
+    override fun availableVoices(): List<SystemTtsVoice> = runCatching {
+        AVSpeechSynthesisVoice.speechVoices()
+            .mapNotNull { voice ->
+                // ObjC 轻量泛型在 Kotlin/Native 绑定里退化为 List<*>，逐个还原成语音对象
+                (voice as? AVSpeechSynthesisVoice)?.let { installed ->
+                    val id = installed.identifier
+                    if (id.isBlank()) {
+                        null
+                    } else {
+                        SystemTtsVoice(
+                            id = id,
+                            name = installed.name,
+                            language = installed.language,
+                        )
+                    }
+                }
+            }
+            .sortedWith(compareBy<SystemTtsVoice>({ it.language }, { it.name }, { it.id }))
+    }.getOrDefault(emptyList())
+
+    /**
+     * 读取 App 内选中的具体语音。
+     *
+     * 返回 null 表示未选择、语音包已被卸载或 identifier 无效，此时不写 `utterance.voice`，
+     * 让系统走默认语音，避免选中的语音失效后整段朗读失败。
+     */
+    private fun selectedVoice(): AVSpeechSynthesisVoice? {
+        val identifier = PreferenceProviders.get().getString(PreferKey.ttsVoice, "").trim()
+        if (identifier.isEmpty()) return null
+        // Objective-C 工厂方法 voiceWithIdentifier:（Swift 侧表现为 init?(identifier:)）
+        return runCatching { AVSpeechSynthesisVoice.voiceWithIdentifier(identifier) }.getOrNull()
+    }
+
     override fun registerProgressListener(
         listener: TtsProgressListener,
         utteranceIdPrefix: String?,
@@ -240,6 +294,8 @@ class IosSystemTtsEngine : SystemTtsEngine {
                 AVSpeechUtteranceMinimumSpeechRate,
                 AVSpeechUtteranceMaximumSpeechRate
             )
+            // 用户在 App 内指定的具体语音；null 时不覆盖系统默认
+            voice = selectedVoice()
         }
         bindId(utterance, utteranceId)
         synthesizer.speakUtterance(utterance)

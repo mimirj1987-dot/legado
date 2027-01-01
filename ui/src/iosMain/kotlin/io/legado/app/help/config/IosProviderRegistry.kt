@@ -20,7 +20,7 @@ import io.legado.app.help.file.registerNativeFileDownloader
 import io.legado.app.help.http.registerIosBackstageWebView
 import io.legado.app.help.http.registerIosChallengeSolver
 import io.legado.app.help.image.IosImageOps
-import io.legado.app.help.image.NativeBitmapProvider
+import io.legado.app.help.image.SharedBitmapProvider
 import io.legado.app.help.image.registerIosBookImageLoader
 import io.legado.app.help.image.registerReaderImageResolver
 import io.legado.app.help.log.registerNativeAppLogHost
@@ -41,7 +41,6 @@ import io.legado.app.help.service.registerIosBackgroundTasks
 import io.legado.app.help.service.registerIosCacheBookServiceNotifications
 import io.legado.app.help.service.registerIosServiceLauncher
 import io.legado.app.help.service.registerNativeUpdateBookCallback
-import io.legado.app.help.source.registerNativeSourceHelpAccessor
 import io.legado.app.help.source.registerNativeSourceProviders
 import io.legado.app.help.source.registerNativeVerificationUiProvider
 import io.legado.app.help.storage.registerNativeBackupRestoreHook
@@ -49,6 +48,8 @@ import io.legado.app.help.toast.registerIosToaster
 import io.legado.app.help.tts.IosHttpTtsPlayer
 import io.legado.app.help.tts.TtsEngineProvider
 import io.legado.app.help.tts.registerIosSystemTtsEngine
+import io.legado.app.help.update.UpdatePlatform
+import io.legado.app.help.update.registerNativeAppUpdate
 import io.legado.app.help.ui.registerIosOpenUrlProvider
 import io.legado.app.help.ui.registerNativeUserAgentProvider
 import io.legado.app.model.fileBook.BitmapProviders
@@ -61,6 +62,7 @@ import io.legado.app.model.registerNativeCacheBookCallback
 import io.legado.app.model.script.registerNativeJsEngines
 import io.legado.app.model.webBook.registerNativeWebBookProviders
 import io.legado.app.ui.IosNotificationPublisher
+import io.legado.app.ui.IosPlatformCapabilities
 import io.legado.app.ui.IosShareInbox
 import io.legado.app.ui.book.changesource.registerNativeChangeBookSourcePlatform
 import io.legado.app.ui.book.manage.registerNativeBookshelfManagePlatform
@@ -95,8 +97,8 @@ private var providersRegistered = false
  * 3. registerNativeHttpProvider 在数据库/书籍缓存之前
  * 4. registerIosDatabaseDriver / BookStorage / BookImageStorage / LocalBookLocator 在文件目录之后
  *    (路径从 AppFilesDirs 派生)
- * 5. AppDbAccessor / BookHelpAccessor / SourceHelpAccessor / SourceCacheProvider /
- *    FileCacheProvider 在数据库之后; SourceCache 未注册时 JS cache.get/put 失败被
+ * 5. AppDbAccessor / BookHelpAccessor / SourceCacheProvider / FileCacheProvider 在数据库之后;
+ *    SourceCache 未注册时 JS cache.get/put 失败被
  *    runCatching 吞掉 (书源变量缓存失效), FileCache 未注册时文件层抛 IllegalStateException
  * 6. registerNativeJsEngines 在任何 JS eval / JsBindings 构造之前 (未注册会 checkNotNull 失败)
  * 7. registerIosSystemTtsEngine 在 JsEngines 之后; UpdateBookCallback 须在 Toaster +
@@ -215,13 +217,9 @@ fun registerIosProviders() {
     // BookHelpAccessor: 委托 BookStorageProviders.saveText 落盘章节正文 (供 BookContent 用)
     // ContentProcessorAccessor: 复用 commonMain 的 ContentProcessorShared 提供完整正文处理
     // (替换规则 / 简繁 / 段落重排 / 去重标题, 依赖 AppDbProviders 已就绪)
-    // SourceHelpAccessor: nativeMain NativeSourceHelpAccessor (删源后 SourceConfig.removeSource +
-    // AppCacheManager.clearSourceVariables; ReadBook/AudioPlay 内存缓存快捷路径无对应单例故返回 null,
-    // 由调用方回退 bookSourceDao 查询)
     registerIosAppDbAccessor()
     registerNativeBookHelpAccessor()
     registerNativeContentProcessorAccessor()
-    registerNativeSourceHelpAccessor()
 
     // 6.5 缓存 provider (SourceCacheProvider + FileCacheProvider, 依赖 AppFilesDirs, 必须在 JS 引擎之前)
     // - SourceCacheProvider: 替代 app 端 CacheManager 的 cacheDao + LruCache 双层缓存 (iOS 端用
@@ -258,11 +256,11 @@ fun registerIosProviders() {
     // 须在任何书源请求之前)
     registerIosChallengeSolver()
 
-    // 7.5 BitmapProvider (CbzFile/EpubFile 封面提取用, 委托 IosImageOps 的 UIImage 解码/编码)
+    // 7.5 BitmapProvider (CbzFile/EpubFile 封面提取用, 四端共用 SharedBitmapProvider)
     // 必须在任何封面提取调用之前 (BitmapProviders 未注册时 get() 抛 IllegalStateException)
-    BitmapProviders.register(NativeBitmapProvider(IosImageOps))
+    BitmapProviders.register(SharedBitmapProvider)
 
-    // 7.6 本地书 accessor + cbz 容器工厂 (FileBookProviders: epub 走 nativeMain EpubFile,
+    // 7.6 本地书 accessor + 容器工厂 (FileBookProviders: epub 走 commonMain EpubFile,
     // cbz 走 commonMain CbzFile + NativeZipFileWrapperFactory, pdf 走 commonMain PdfFileShared,
     // 其渲染后端经 PDF 渲染后端注册, 见下方屏幕尺寸 provider 之后的那条)
     // iOS 额外包一层 security-scoped 授权装饰器 (外部目录书籍文件需授权才能读)
@@ -334,6 +332,9 @@ fun registerIosProviders() {
     // 但 ReadBookStateProviders 还被 Book.delete 消费 (删除正在阅读的书时清理阅读状态),
     // 故本注册保留
     registerNativeBookControllerProviders()
+
+    // 更新检测环境 (GitHub Release, 只检测不下载)
+    registerNativeAppUpdate(UpdatePlatform.IOS) { IosPlatformCapabilities.getAppVersionName() }
 
     // 缓存书籍后台续跑 (退后台收尾窗口 + BGProcessingTask 链式续约, 实现见 core iosMain
     // help/service/IosBackgroundTasks.kt)。BGTaskScheduler 的 registerForTaskWithIdentifier

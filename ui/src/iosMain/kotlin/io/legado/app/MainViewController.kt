@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.ui.InternalComposeUiApi::class)
+
 package io.legado.app
 
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -8,6 +10,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalPlatformWindowInsets
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.window.ComposeUIViewController
 import io.legado.app.constant.AppLog
@@ -43,12 +46,14 @@ import io.legado.app.ui.association.DeepLinkImportHost
 import io.legado.app.ui.about.notifyAppCrash
 import io.legado.app.ui.about.preferenceUpVersionStore
 import io.legado.app.ui.about.upVersion
+import io.legado.app.ui.compose.platform.IosVolumeKeyInputHost
 import io.legado.app.ui.compose.platform.LocalAppConfigProvider
 import io.legado.app.ui.compose.platform.LocalEventBusProvider
 import io.legado.app.ui.compose.platform.LocalThemeStoreProvider
 import io.legado.app.ui.compose.platform.SharedAppConfigProvider
 import io.legado.app.ui.compose.platform.SharedEventBusProvider
 import io.legado.app.ui.compose.platform.SharedThemeStoreProvider
+import io.legado.app.ui.compose.platform.rememberIosFixedBottomWindowInsets
 import io.legado.app.ui.compose.theme.AppTheme
 import io.legado.app.ui.compose.toast.UiToastHost
 import io.legado.app.ui.reader.ReaderDictWord
@@ -117,6 +122,7 @@ fun MainViewController(): UIViewController {
         // 零薄壳: AppNavigator + ScreenModelStore 是唯一状态源 (对照 desktop Main.kt line 346-347)
         val navigator = remember { AppNavigator(AppRoute.Main()) }
         val screenModelStore = remember { ScreenModelStore() }
+        val iosFixedWindowInsets = rememberIosFixedBottomWindowInsets()
 
         // 系统深浅色变化入口 (themeMode="0" 跟随系统): Compose 侧读到的系统深色值回写业务层,
         // 由业务层按新的日/夜重算并应用主题色 (初值走同一条链, 见注册期的 NativeSystemTheme.init)
@@ -126,6 +132,7 @@ fun MainViewController(): UIViewController {
         }
 
         CompositionLocalProvider(
+            LocalPlatformWindowInsets provides iosFixedWindowInsets,
             LocalThemeStoreProvider provides themeStoreProvider,
             LocalAppConfigProvider provides appConfigProvider,
             LocalEventBusProvider provides eventBusProvider,
@@ -154,6 +161,9 @@ fun MainViewController(): UIViewController {
                             navigator = navigator,
                             screenModelStore = screenModelStore,
                         )
+                        // iOS 硬件音量键输入宿主 (同根唯一一份, 仅在当前可交互且快捷键栈存在
+                        // 启用中的音量快捷键时接管, 退出条件即释放恢复系统音量)
+                        IosVolumeKeyInputHost()
                         // 启动期维护 (下沉件 StartupMaintenanceShared, 与 Android/桌面同一份):
                         // 默认数据补齐 + 缓存清理 + WebDav 进度同步。必须排在下方"升级更新日志"之前
                         // —— 维护的"这一版要不要补默认数据"与弹窗"这一版要不要展示"读的是**同一份

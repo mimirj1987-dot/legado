@@ -1,5 +1,6 @@
 package io.legado.app.model.chapter
 
+import io.legado.app.api.controller.ReadBookStateProviders
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.EventBus
 import io.legado.app.data.AppDbProviders
@@ -9,134 +10,53 @@ import io.legado.app.data.entities.BookProgress
 import io.legado.app.help.AppWebDavShared
 import io.legado.app.help.book.ContentProcessorProviders
 import io.legado.app.help.book.isNotShelf
+import io.legado.app.help.coroutine.IoDispatcher
+import io.legado.app.help.coroutine.mainDispatcher
 import io.legado.app.model.ReadTimeRecorder
+import io.legado.app.model.session.BookSession
+import io.legado.app.model.session.BookSessionStore
+import io.legado.app.model.session.sessionCopy
+import io.legado.app.ui.root.BookContentKey
 import io.legado.app.utils.postEvent
 import io.legado.app.utils.systemCurrentTimeMillis
-import kotlinx.atomicfu.atomic
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.runBlocking
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
 /**
  * 交接时固定的进度快照 (调用方拍下当时生效的书/章/位置, 后续保存/上传只操作快照)。
  *
  * @param book 交接发生时的书籍实体引用
  * @param chapterUrl 已接纳当前章地址; 保存按该地址定位, 不得回退到数字序号
- * @param durChapterPos 章内位置, 末页/末图停留时由调用方取负编码 (同 [ChapterProgressStore.save])
- * @param stillCurrent 可选写库前校验: 在实际事务内确认当前内容未被目录删除等置为失效
- * @param writeTicket 普通保存的 owner 门禁票据; 交接快照使用 bypassSelection 票据
+ * @param durChapterPos 章内位置, 末页/末图停留时由调用方取负编码 (同 [ChapterProgressStore.enqueueSave])
+ * @param stillCurrent 普通保存的写库/回写前校验: 返回 false 本次不写库/不回写内存
+ * @param resolveCurrentChapter 无章节行时按 [chapterUrl] 解析当前目录里的真实章 (返回 null =
+ *   该章已不在当前目录, 本次不写内存进度); 必填。序号与章名都取自这个对象, 不受目录重排影响
+ * @param forHandoff 交接/退出等待的固定快照: true 时跳过活动状态复核
  */
 data class ChapterProgressSnapshot(
     val book: Book,
-    val durChapterIndex: Int,
     val durChapterPos: Int,
     val chapter: BookChapter?,
     val chapterUrl: String,
     val stillCurrent: (() -> Boolean)? = null,
-    val writeTicket: ChapterProgressSnapshotTicket,
+    val resolveCurrentChapter: () -> BookChapter?,
+    val forHandoff: Boolean = false,
 )
 
-/** 同章零写时门禁内捕获的真实章位。 */
-data class ChapterPositionAt(val index: Int, val pos: Int)
-
-/** 目录选章提交结果 (四模式共用)。 */
-sealed interface SelectionCommitResult {
-    /** 本请求已不是最新接纳 (页内选择/更新选择已登记): 零写退出, 更新选择经其自己的提交接手 */
-    data object Superseded : SelectionCommitResult
-
-    /** 真实已发布活动章已是所选: 零写保持现状不重定位; [actual] 是同一锁内捕获的章位,
-     *  供调用方对齐路由快照 (gate 释放后 owner 状态可能已被更新选择改变, 不得锁外重读) */
-    data class SameChapter(val actual: ChapterPositionAt) : SelectionCommitResult
-
-    /** 已提交并失效旧活动章身份: 调用方施加定位 */
-    data object Committed : SelectionCommitResult
-
-    /** 提交失败: 旧活动章保持有效, [error] 沿调用方既有错误通道反馈 */
-    data class Failed(val error: Throwable) : SelectionCommitResult
-}
-
-/**
- * 单个活动内容所有者的进度写入门禁。
- *
- * 选择/内容状态变更、普通快照采样与真实 writer 事务共用同一把窄互斥，按 owner 独立。
- * 状态变更在 gate 内完成；普通票据只绑定 gate 内采样的 stateToken，保存持 gate 到事务结束。
- * 不跨书/跨模式共用，不做目录、播放或 UI 动作。
- */
-class ChapterProgressWriteGate {
-    private val mutex = Mutex()
-    private val stateToken = atomic(0L)
-
-    /** 在 gate 内完成一次真实选择/内容状态变更。 */
-    suspend fun <T> withState(block: suspend () -> T): T =
-        mutex.withLock {
-            stateToken.incrementAndGet()
-            block()
-        }
-
-    fun <T> withStateBlocking(block: () -> T): T =
-        lockBlocking {
-            stateToken.incrementAndGet()
-            block()
-        }
-
-    /** 目录事务等需要在 gate 内读取/发布状态时不自动换代。 */
-    suspend fun <T> withLock(block: suspend () -> T): T = mutex.withLock { block() }
-
-    fun <T> withLockBlocking(block: () -> T): T = lockBlocking(block)
-
-    /** 已持 gate 的目录事务在提交后使旧普通票据失效。 */
-    fun markStateChangedLocked() {
-        stateToken.incrementAndGet()
-    }
-
-    /** 在 gate 内读取普通状态并生成同一时刻的票据; 交接票据 bypass selection。 */
-    fun <T> snapshotBlocking(
-        bypassSelection: Boolean = false,
-        block: (ChapterProgressSnapshotTicket) -> T,
-    ): T = lockBlocking {
-        block(ChapterProgressSnapshotTicket(this, stateToken.value, bypassSelection))
-    }
-
-    /** 普通写入持 gate 跨越事务; 票据版本不再是当前 stateToken 时拒绝。 */
-    suspend fun <T> withWrite(
-        ticket: ChapterProgressSnapshotTicket,
-        block: suspend () -> T,
-    ): Boolean = mutex.withLock {
-        if (!ticket.bypassSelection && stateToken.value != ticket.version) {
-            false
-        } else {
-            block()
-            true
-        }
-    }
-
-    private fun <T> lockBlocking(block: () -> T): T {
-        if (mutex.tryLock()) {
-            return try {
-                block()
-            } finally {
-                mutex.unlock()
-            }
-        }
-        return runBlocking {
-            mutex.withLock { block() }
-        }
-    }
-}
-
-/** 快照绑定的窄门禁票据。 */
-data class ChapterProgressSnapshotTicket(
-    val gate: ChapterProgressWriteGate,
-    val version: Long,
-    val bypassSelection: Boolean,
+/** Web 端一次进度提交实际接纳的结果，响应与后续上传都以此为准。 */
+data class AcceptedProgress(
+    val book: Book,
+    val progress: BookProgress,
+    val chapterUrl: String,
+    val fresh: Boolean,
 )
 
 /**
@@ -145,139 +65,397 @@ data class ChapterProgressSnapshotTicket(
  */
 object ChapterProgressStore {
 
-    /**
-     * 目录选章提交原语 (四模式共用): owner 门禁内一次线性化——
-     * 1. [isLatestRequest] 失败: 本请求已不是最新接纳, 零写返回 [SelectionCommitResult.Superseded];
-     * 2. [isRealSameChapter] 命中: 真实已发布活动章与所选相同 (凭同一门禁内的 owner 状态为据,
-     *    并在同一锁内捕获实际章位随 [SelectionCommitResult.SameChapter] 返回),
-     *    零写返回 [SelectionCommitResult.SameChapter] (保持现状, 不重定位);
-     * 3. 否则 await [write] 两列 PATCH, 成功后在同锁内执行 [onCommittedLocked] (失效旧活动
-     *    身份并写目标状态) 再 markStateChangedLocked, 返回 [SelectionCommitResult.Committed];
-     *    [write] 失败则锁内内存状态完全不改, 返回 [SelectionCommitResult.Failed] 携带原异常
-     *    (旧活动章保持有效, 后续同章请求按真实状态零写)。
-     *
-     * 线性化点 = 锁内第 1 步核验: 核验通过后本请求完成提交, 期间到达的更新选择由它自己的
-     * 锁内核验接手, 本请求不因后到代次回滚。整段切 [Dispatchers.Default] 执行: 锁跨 IO,
-     * 避免 Main 段 withStateBlocking 的 runBlocking 与本段互等; 两个回调均为纯内存读写,
-     * 不等待其他锁。
-     */
-    suspend fun commitChapterSelection(
-        gate: ChapterProgressWriteGate,
-        isLatestRequest: () -> Boolean,
-        isRealSameChapter: () -> ChapterPositionAt?,
-        write: suspend () -> Unit,
-        onCommittedLocked: () -> Unit,
-    ): SelectionCommitResult = withContext(Dispatchers.Default) {
-        gate.withLock {
-            if (!isLatestRequest()) return@withLock SelectionCommitResult.Superseded
-            isRealSameChapter()?.let { return@withLock SelectionCommitResult.SameChapter(it) }
-            currentCoroutineContext().ensureActive()
-            // 已开写完成结果才失效: 核验通过后 DAO 与锁内失效回调/mark 用单个
-            // NonCancellable 小段完成 (同各页 handoffSnapshot 收尾口径), 写等待之外的
-            // 挂起点仍可取消; 网络/渲染不进本段
-            try {
-                withContext(NonCancellable) {
-                    write()
-                    onCommittedLocked()
-                    gate.markStateChangedLocked()
+    private sealed class PersistEntry {
+        class Save(
+            var snapshot: ChapterProgressSnapshot,
+            val callbacks: MutableList<() -> Unit>,
+            val waiters: MutableList<CompletableDeferred<Unit>>,
+        ) : PersistEntry()
+
+        class Barrier(
+            val action: suspend () -> Unit,
+            val done: CompletableDeferred<Unit>,
+        ) : PersistEntry()
+
+        class Flush(val done: CompletableDeferred<Unit>) : PersistEntry()
+    }
+
+    private class BookPersistQueue {
+        val entries = ArrayDeque<PersistEntry>()
+        var running = false
+    }
+
+    private data class SavedProgress(
+        val index: Int,
+        val pos: Int,
+        val title: String,
+        val time: Long,
+    )
+
+    private val queueLock = SynchronizedObject()
+    private val queues = HashMap<String, BookPersistQueue>()
+    private val persistScope = CoroutineScope(SupervisorJob() + IoDispatcher)
+
+    fun enqueueSave(snapshot: ChapterProgressSnapshot, onCommitted: (() -> Unit)? = null) {
+        val callbacks: MutableList<() -> Unit> =
+            if (onCommitted == null) mutableListOf() else mutableListOf(onCommitted)
+        enqueue(snapshot.book.bookUrl, PersistEntry.Save(snapshot, callbacks, mutableListOf()))
+    }
+
+    suspend fun saveAwait(snapshot: ChapterProgressSnapshot) {
+        val done = CompletableDeferred<Unit>()
+        enqueue(
+            snapshot.book.bookUrl,
+            PersistEntry.Save(snapshot, mutableListOf(), mutableListOf(done)),
+        )
+        done.await()
+    }
+
+    suspend fun flush(bookUrl: String) {
+        val done = CompletableDeferred<Unit>()
+        enqueue(bookUrl, PersistEntry.Flush(done))
+        done.await()
+    }
+
+    suspend fun <T> runSerialized(bookUrl: String, block: suspend () -> T): T {
+        var result: Result<T>? = null
+        val done = CompletableDeferred<Unit>()
+        enqueue(
+            bookUrl,
+            PersistEntry.Barrier(
+                action = {
+                    try {
+                        result = Result.success(block())
+                    } catch (e: Throwable) {
+                        result = Result.failure<T>(e)
+                        throw e
+                    }
+                },
+                done = done,
+            ),
+        )
+        done.await()
+        return checkNotNull(result).getOrThrow()
+    }
+
+    suspend fun writeSelection(book: Book, chapterUrl: String, pos: Int) {
+        require(chapterUrl.isNotEmpty()) { "章节地址为空" }
+        runSerialized(book.bookUrl) {
+            BookSessionStore.withCatalogWrite(book.bookUrl) {
+                if (book.isNotShelf) {
+                    BookSessionStore.publishProgress(book, chapterUrl, pos)
+                    return@withCatalogWrite
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                return@withLock SelectionCommitResult.Failed(e)
+                val appDb = AppDbProviders.get()
+                appDb.runInTransactionSuspending {
+                    val latest = checkNotNull(appDb.bookDao.getBook(book.bookUrl)) {
+                        "书籍记录不存在"
+                    }
+                    check(latest.origin == book.origin) { "书籍来源已变化" }
+                    check(!latest.isNotShelf) { "书籍已不在书架" }
+                    val chapter = checkNotNull(
+                        appDb.bookChapterDao.getChapterByUrl(book.bookUrl, chapterUrl)
+                    ) { "章节不在当前目录" }
+                    appDb.bookDao.upDurChapter(book.bookUrl, chapter.index, pos)
+                }
             }
-            SelectionCommitResult.Committed
         }
     }
 
-    /** 快照版 [save]: 交接时固定旧书/章/位置, 不读任何"当前书"状态。 */
-    suspend fun save(snapshot: ChapterProgressSnapshot) =
-        saveProgress(
-            snapshot.book,
-            snapshot.durChapterPos,
-            snapshot.chapterUrl,
-            snapshot.stillCurrent,
-            snapshot.writeTicket,
-        )
-
-    /**
-     * owner 外入口 (RSS 等) 的进度写; 四模式普通保存必须走 [save] 的票据。
-     *
-     * @param durChapterPos 章内位置; 末页/末图停留时由调用方取负编码
-     * @param chapter 当前章对象 (只用于取其 URL 定位; 章名/索引以 DB 当前行为准)
-     */
-    suspend fun saveWithoutOwnerGate(
+    suspend fun persistResourceUrl(
         book: Book,
-        durChapterPos: Int,
-        chapter: BookChapter?,
+        chapter: BookChapter,
+        content: String,
+        inBookshelf: Boolean = !book.isNotShelf,
+        stillCurrent: (() -> Boolean)? = null,
     ) {
-        val chapterUrl = chapter?.url?.takeIf { it.isNotEmpty() } ?: return
-        saveProgress(book, durChapterPos, chapterUrl)
+        runSerialized(book.bookUrl) {
+            BookSessionStore.withCatalogWrite(book.bookUrl) {
+                if (stillCurrent == null || withContext(mainDispatcher) { stillCurrent() }) {
+                    chapter.updateResourceUrl(content, book, inBookshelf)
+                }
+            }
+        }
     }
 
-    private suspend fun saveProgress(
-        book: Book,
-        durChapterPos: Int,
+    /**
+     * Web 端进度提交与同书址目录写共用互斥：事务内完成正式书读取/比较/PATCH，或无正式行时
+     * 在提交后对试读会话做一次原子进度接纳；校验、按章址定位和时间比较均在原子变更内完成。
+     * 仅新接纳结果在释放锁前写给活动阅读状态，正式书上传由调用方在锁外处理。
+     */
+    suspend fun saveWebProgress(
+        key: BookContentKey,
         chapterUrl: String,
-        stillCurrent: (() -> Boolean)? = null,
-        writeTicket: ChapterProgressSnapshotTicket? = null,
-    ) {
-        if (chapterUrl.isEmpty()) return
+        progress: BookProgress,
+        preview: BookSession?,
+    ): AcceptedProgress? = runSerialized(key.bookUrl) { BookSessionStore.withCatalogWrite(key.bookUrl) {
         val appDb = AppDbProviders.get()
-        var committedIndex: Int? = null
-        var committedTitle: String? = null
-        var committedTime: Long? = null
-        var committedPos: Int? = null
-        suspend fun write() {
-            appDb.runInTransactionSuspending(
-                onCommitted = {
-                    // 事务 END 成功后、仍是同一活动所有者才发布这一小组内存进度;
-                    // 不把上传/计时等异步工作塞进提交段。
-                    if (stillCurrent?.invoke() != false) {
-                        committedIndex?.let { index ->
-                            book.durChapterIndex = index
-                            book.durChapterPos = committedPos ?: durChapterPos
-                            book.durChapterTitle = committedTitle ?: book.durChapterTitle
-                            committedTime?.let { book.durChapterTime = it }
-                            book.lastCheckCount = 0
+        var trial = false
+        var outcome: AcceptedProgress? = null
+        appDb.runInTransactionSuspending(
+            onCommitted = {
+                if (trial) {
+                    outcome = null
+                    preview?.target?.update { current ->
+                        outcome = null
+                        if (current.key != key || !current.ready || current.inBookshelf) {
+                            return@update current
+                        }
+                        val chapter = current.chapters.firstOrNull { it.url == chapterUrl }
+                            ?: return@update current
+                        val stale = progress.durChapterTime < current.book.durChapterTime
+                        val book = if (stale) current.book else current.book.sessionCopy().apply {
+                            durChapterIndex = chapter.index
+                            durChapterTitle = chapter.title
+                            durChapterPos = progress.durChapterPos
+                            durChapterTime = progress.durChapterTime
+                        }
+                        val actualChapter = current.chapters.getOrNull(book.durChapterIndex)
+                            ?: return@update current
+                        outcome = AcceptedProgress(
+                            book,
+                            BookProgress(book),
+                            actualChapter.url,
+                            !stale,
+                        )
+                        if (stale) current else current.copy(book = book)
+                    }
+                }
+            },
+            block = block@{
+                val book = appDb.bookDao.getBook(key.bookUrl)
+                if (book == null || book.isNotShelf) {
+                    trial = true
+                    return@block
+                }
+                if (book.origin != key.origin) return@block
+                val chapter = appDb.bookChapterDao.getChapterByUrl(key.bookUrl, chapterUrl)
+                    ?: return@block
+                if (progress.durChapterTime < book.durChapterTime) {
+                    val currentChapter = appDb.bookChapterDao.getChapter(
+                        key.bookUrl,
+                        book.durChapterIndex,
+                    ) ?: return@block
+                    outcome = AcceptedProgress(book, BookProgress(book), currentChapter.url, false)
+                    return@block
+                }
+                appDb.bookDao.patchSyncedProgress(
+                    bookUrl = key.bookUrl,
+                    origin = key.origin,
+                    index = chapter.index,
+                    pos = progress.durChapterPos,
+                    title = chapter.title,
+                    time = progress.durChapterTime,
+                    syncTime = book.syncTime,
+                )
+                outcome = AcceptedProgress(
+                    book,
+                    progress.copy(
+                        name = book.name,
+                        author = book.author,
+                        durChapterIndex = chapter.index,
+                        durChapterTitle = chapter.title,
+                    ),
+                    chapter.url,
+                    true,
+                )
+            },
+        )
+        withContext(mainDispatcher) {
+            outcome?.takeIf { it.fresh }?.let {
+                ReadBookStateProviders.getOrNull()?.setWebBookProgress(it.book, it.progress)
+            }
+        }
+        outcome
+    } }
+
+    private fun enqueue(bookUrl: String, entry: PersistEntry) {
+        var start = false
+        synchronized(queueLock) {
+            val queue = queues.getOrPut(bookUrl) { BookPersistQueue() }
+            val tail = queue.entries.lastOrNull()
+            if (entry is PersistEntry.Save && !entry.snapshot.forHandoff &&
+                tail is PersistEntry.Save && !tail.snapshot.forHandoff
+            ) {
+                tail.snapshot = entry.snapshot
+                if (entry.callbacks.isNotEmpty()) tail.callbacks.addAll(entry.callbacks)
+                if (entry.waiters.isNotEmpty()) tail.waiters.addAll(entry.waiters)
+            } else {
+                queue.entries.addLast(entry)
+            }
+            if (!queue.running) {
+                queue.running = true
+                start = true
+            }
+        }
+        if (start) launchQueue(bookUrl)
+    }
+
+    private fun launchQueue(bookUrl: String) {
+        persistScope.launch {
+            while (true) {
+                val entry = synchronized(queueLock) {
+                    val queue = queues[bookUrl]
+                    if (queue == null || queue.entries.isEmpty()) {
+                        if (queue != null) {
+                            queue.running = false
+                            queues.remove(bookUrl)
+                        }
+                        null
+                    } else {
+                        queue.entries.removeFirst()
+                    }
+                } ?: break
+                processEntry(entry)
+            }
+        }
+    }
+
+    private suspend fun processEntry(entry: PersistEntry) {
+        when (entry) {
+            is PersistEntry.Save -> processSave(entry)
+            is PersistEntry.Barrier -> {
+                try {
+                    entry.action()
+                    entry.done.complete(Unit)
+                } catch (e: Throwable) {
+                    entry.done.completeExceptionally(e)
+                }
+            }
+
+            is PersistEntry.Flush -> entry.done.complete(Unit)
+        }
+    }
+
+    private suspend fun processSave(entry: PersistEntry.Save) {
+        var error: Throwable? = null
+        val committed = try {
+            executeSave(entry.snapshot)
+        } catch (e: Throwable) {
+            error = e
+            false
+        }
+        val failure = error
+        if (failure != null) {
+            if (entry.waiters.isNotEmpty()) {
+                entry.waiters.forEach { it.completeExceptionally(failure) }
+            }
+            if ((entry.waiters.isEmpty() || entry.callbacks.isNotEmpty()) &&
+                failure !is CancellationException
+            ) {
+                AppLog.put("保存阅读进度失败\n${failure.message}", failure)
+            }
+            return
+        }
+        if (committed && entry.callbacks.isNotEmpty()) {
+            try {
+                withContext(mainDispatcher) {
+                    entry.callbacks.forEach { callback ->
+                        try {
+                            callback()
+                        } catch (e: Throwable) {
+                            if (e !is CancellationException) {
+                                AppLog.put("保存阅读进度回调失败\n${e.message}", e)
+                            }
                         }
                     }
-                },
-                block = block@{
-                    if (stillCurrent?.invoke() == false) {
-                        return@block
+                }
+            } catch (e: Throwable) {
+                if (e !is CancellationException) {
+                    AppLog.put("保存阅读进度回调失败\n${e.message}", e)
+                }
+            }
+        }
+        entry.waiters.forEach { it.complete(Unit) }
+    }
+
+    private suspend fun executeSave(snapshot: ChapterProgressSnapshot): Boolean {
+        if (snapshot.chapterUrl.isEmpty()) return false
+        val book = snapshot.book
+        val chapterUrl = snapshot.chapterUrl
+        val committed = BookSessionStore.withCatalogWrite(book.bookUrl) {
+            if (!snapshot.forHandoff) {
+                val check = snapshot.stillCurrent
+                if (check != null && !withContext(mainDispatcher) { check() }) {
+                    return@withCatalogWrite false
+                }
+            }
+            if (book.isNotShelf) {
+                val handoffChapter = snapshot.chapter
+                val resolved = if (snapshot.forHandoff && handoffChapter != null) {
+                    handoffChapter
+                } else {
+                    val loaded = withContext(mainDispatcher) {
+                        if (!snapshot.forHandoff) {
+                            val check = snapshot.stillCurrent
+                            if (check != null && !check()) return@withContext null
+                        }
+                        snapshot.resolveCurrentChapter()
                     }
-                    // 条件写与有效索引读取同处一个 writer 事务: 读到当前 URL 行后才允许更新,
-                    // 避免 UPDATE 成功、取不到行号时仍把旧快照回写到内存。
+                    loaded ?: return@withCatalogWrite false
+                }
+                val progress = SavedProgress(
+                    index = resolved.index,
+                    pos = snapshot.durChapterPos,
+                    title = resolved.getDisplayTitle(
+                        ContentProcessorProviders.get().getTitleReplaceRules(book),
+                        book.getUseReplaceRule(),
+                    ),
+                    time = systemCurrentTimeMillis(),
+                )
+                applyCommitted(snapshot, progress, publishProgress = true)
+                true
+            } else {
+                val appDb = AppDbProviders.get()
+                var saved: SavedProgress? = null
+                appDb.runInTransactionSuspending {
+                    val row = appDb.bookDao.getBook(book.bookUrl) ?: return@runInTransactionSuspending
+                    if (row.isNotShelf || row.origin != book.origin) return@runInTransactionSuspending
                     val currentChapter = appDb.bookChapterDao.getChapterByUrl(book.bookUrl, chapterUrl)
-                        ?: return@block
-                    // 按这一条 URL 的当前章节行取名/序号: 不用快照里可能过期的展示字段
-                    val durChapterTitle = currentChapter.getDisplayTitle(
+                        ?: return@runInTransactionSuspending
+                    val title = currentChapter.getDisplayTitle(
                         ContentProcessorProviders.get().getTitleReplaceRules(book),
                         book.getUseReplaceRule(),
                     )
-                    val durChapterTime = systemCurrentTimeMillis()
+                    val time = systemCurrentTimeMillis()
                     val updated = appDb.bookDao.updateProgressByChapterUrl(
                         bookUrl = book.bookUrl,
                         chapterUrl = chapterUrl,
-                        durChapterPos = durChapterPos,
-                        durChapterTime = durChapterTime,
-                        durChapterTitle = durChapterTitle,
+                        durChapterPos = snapshot.durChapterPos,
+                        durChapterTime = time,
+                        durChapterTitle = title,
                     )
-                    if (updated == 0) return@block
-                    committedIndex = currentChapter.index
-                    committedPos = durChapterPos
-                    committedTitle = durChapterTitle
-                    committedTime = durChapterTime
+                    if (updated == 0) return@runInTransactionSuspending
+                    saved = SavedProgress(currentChapter.index, snapshot.durChapterPos, title, time)
                 }
-            )
+                val progress = saved ?: return@withCatalogWrite false
+                applyCommitted(snapshot, progress, publishProgress = false)
+                true
+            }
         }
-        if (writeTicket != null) {
-            writeTicket.gate.withWrite(writeTicket) { write() }
-        } else {
-            write()
+        if (committed) ReadTimeRecorder.flushAll()
+        return committed
+    }
+
+    private suspend fun applyCommitted(
+        snapshot: ChapterProgressSnapshot,
+        progress: SavedProgress,
+        publishProgress: Boolean,
+    ) {
+        val check = snapshot.stillCurrent
+        withContext(mainDispatcher) {
+            if (snapshot.forHandoff || check == null || check()) {
+                val book = snapshot.book
+                book.durChapterIndex = progress.index
+                book.durChapterPos = progress.pos
+                book.durChapterTitle = progress.title
+                book.durChapterTime = progress.time
+                book.lastCheckCount = 0
+                if (publishProgress) {
+                    BookSessionStore.publishProgress(book, snapshot.chapterUrl)
+                }
+            }
         }
-        if (committedIndex != null) ReadTimeRecorder.flushAll()
     }
 
     /**
@@ -304,7 +482,7 @@ object ChapterProgressStore {
             AppWebDavShared.uploadBookProgress(fresh)
             currentCoroutineContext().ensureActive()
             if (fresh.syncTime != syncTimeBefore) {
-                bookDao.upSyncTime(fresh.bookUrl, fresh.syncTime)
+                bookDao.upSyncTime(fresh.bookUrl, fresh.origin, fresh.name, fresh.author, fresh.syncTime)
             }
         }.onFailure {
             currentCoroutineContext().ensureActive()
@@ -325,7 +503,7 @@ object ChapterProgressStore {
     ) {
         if (!enabled) return
         if (book.isNotShelf) return
-        scope.launch {
+        scope.launch(IoDispatcher) {
             AppWebDavShared.syncProgress(
                 book = book,
                 manual = false,

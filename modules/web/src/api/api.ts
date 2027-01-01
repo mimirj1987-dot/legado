@@ -12,6 +12,10 @@ export type LeagdoApiResponse<T> = {
   data: T
 }
 
+export type LeagdoShelfBookResponse<T> = LeagdoApiResponse<T> & {
+  shelfBook?: Book
+}
+
 export let legado_http_entry_point = ''
 export let legado_webSocket_entry_point = ''
 
@@ -47,11 +51,10 @@ const saveReadConfig = (config: webReadConfig) =>
   ajax.post<LeagdoApiResponse<unknown>>('saveReadConfig', config)
 
 const saveBookProgress = (bookProgress: BookProgress) =>
-  ajax.post<LeagdoApiResponse<unknown>>('saveBookProgress', bookProgress)
+  ajax.post<LeagdoApiResponse<BookProgress>>('saveBookProgress', bookProgress)
 
 const saveBookProgressWithBeacon = (bookProgress: BookProgress) => {
-  if (!bookProgress) return
-  navigator.sendBeacon(
+  return navigator.sendBeacon(
     new URL('saveBookProgress', legado_http_entry_point),
     JSON.stringify(bookProgress),
   )
@@ -64,7 +67,8 @@ const getBookShelf = (groupId?: number | string) => {
   return ajax.get<LeagdoApiResponse<Book[]>>(url)
 }
 
-export type CatalogBookMetadata = Pick<BaseBook, 'bookUrl' | 'name' | 'author'> & {
+export type CatalogBookMetadata = Pick<BaseBook, 'bookUrl' | 'name'> & {
+  author?: string
   origin?: string
   originName?: string
   tocUrl?: string
@@ -80,7 +84,7 @@ const catalogQuery = (book: CatalogBookMetadata) => {
   const params = new URLSearchParams({
     url: book.bookUrl,
     name: book.name,
-    author: book.author,
+    author: book.author ?? '',
   })
   const optional: Array<[string, unknown]> = [
     ['origin', book.origin],
@@ -102,18 +106,19 @@ const catalogQuery = (book: CatalogBookMetadata) => {
 }
 
 const getChapterList = (book: CatalogBookMetadata) =>
-  ajax.get<LeagdoApiResponse<BookChapter[]>>('getChapterList?' + catalogQuery(book))
+  ajax.get<LeagdoShelfBookResponse<BookChapter[]>>('getChapterList?' + catalogQuery(book))
 
 const refreshToc = (book: CatalogBookMetadata) =>
-  ajax.get<LeagdoApiResponse<BookChapter[]>>('refreshToc?' + catalogQuery(book))
+  ajax.get<LeagdoShelfBookResponse<BookChapter[]>>('refreshToc?' + catalogQuery(book))
 
 const getBookContent = (
   bookUrl: string,
   origin: string | undefined,
   chapterIndex: number,
+  chapterUrl: string,
   refresh = false,
 ) => {
-  const params = new URLSearchParams({ url: bookUrl, index: String(chapterIndex) })
+  const params = new URLSearchParams({ url: bookUrl, index: String(chapterIndex), chapterUrl })
   if (origin) params.set('origin', origin)
   if (refresh) params.set('refresh', 'true')
   return ajax.get<LeagdoApiResponse<string>>('getBookContent?' + params.toString())
@@ -172,7 +177,8 @@ export interface WebExploreKind {
   }
 }
 
-const saveBook = (book: BaseBook) => ajax.post<LeagdoApiResponse<unknown>>('saveBook', book)
+const saveBook = (book: BaseBook) =>
+  ajax.post<LeagdoShelfBookResponse<unknown>>('saveBook', book)
 const deleteBook = (book: BaseBook) => ajax.post<LeagdoApiResponse<unknown>>('deleteBook', book)
 
 export interface WebBookSourcePart {
@@ -307,6 +313,7 @@ const getProxyCoverUrl = (coverUrl: string) => {
 const getProxyImageUrl = (
   bookUrl: string,
   src: string,
+  origin?: string,
   _width?: number | `${number}`,
 ) => {
   void _width
@@ -314,11 +321,13 @@ const getProxyImageUrl = (
   if (src.startsWith('/image?') || src.startsWith('image?')) {
     return toAbsoluteUrl(src)
   }
+  const originParam = origin ? '&origin=' + encodeURIComponent(origin) : ''
   return new URL(
     'image?path=' +
       encodeURIComponent(src) +
       '&url=' +
-      encodeURIComponent(bookUrl),
+      encodeURIComponent(bookUrl) +
+      originParam,
     legado_http_entry_point,
   ).toString()
 }

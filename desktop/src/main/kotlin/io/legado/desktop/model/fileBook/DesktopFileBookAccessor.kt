@@ -1,8 +1,10 @@
 package io.legado.desktop.model.fileBook
 
+import io.legado.app.constant.AppLog
 import io.legado.app.constant.BookType
 import io.legado.app.constant.PreferKey
 import io.legado.app.data.AppDbProviders
+import io.legado.app.utils.ignoreError
 import io.legado.app.data.entities.BaseSource
 import io.legado.app.data.entities.Book
 import io.legado.app.exception.NoStackTraceException
@@ -10,10 +12,6 @@ import io.legado.app.help.archive.ZipArchiveCodec
 import io.legado.app.help.book.BookStorageProviders
 import io.legado.app.help.book.LocalBookLocators
 import io.legado.app.help.book.addType
-import io.legado.app.help.book.archiveName
-import io.legado.app.help.book.effectiveBookSaveDir
-import io.legado.app.help.book.getRemoteUrl
-import io.legado.app.help.book.isArchive
 import io.legado.app.help.book.isEpub
 import io.legado.app.help.book.isImage
 import io.legado.app.help.book.isLocal
@@ -40,7 +38,9 @@ import io.legado.app.model.fileBook.FileBook
 import io.legado.app.model.fileBook.FileBookAccessor
 import io.legado.app.model.fileBook.FileBookLocalImportShared
 import io.legado.app.model.fileBook.FileBookProviders
+import io.legado.app.model.fileBook.TempBookPersistence
 import io.legado.app.model.fileBook.TextFile
+import io.legado.app.model.fileBook.openBookInputStreamWithFallbacks
 import io.legado.app.utils.FileUtilsBase
 import io.legado.app.utils.InputStream
 import io.legado.app.utils.MD5Utils
@@ -51,11 +51,11 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
 import java.io.File
-import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.Paths
 import java.util.Locale
+import kotlin.coroutines.cancellation.CancellationException
 import org.jaudiotagger.audio.AudioFileIO
 
 /**
@@ -108,15 +108,20 @@ class DesktopFileBookAccessor(
      * 桌面视频书暂无封面来源。取不到图返回 false, 界面回落默认封面。
      */
     override fun extractMediaCover(fileRef: String, destPath: String): Boolean {
-        val media = resolveLocalBookFile(fileRef)
-        return runCatching {
+        return try {
+            val media = resolveLocalBookFile(fileRef)
             val artwork = AudioFileIO.read(media).tag?.firstArtwork
-                ?: return@runCatching false
-            val bytes = artwork.binaryData ?: return@runCatching false
-            BitmapProviders.get().decodeStreamAndCompressToJpeg(
-                bytes.inputStream(), File(destPath), 90,
+                ?: return false
+            val bytes = artwork.binaryData ?: return false
+            BitmapProviders.get().decodeBytesAndCompressToJpeg(
+                bytes, File(destPath), 90,
             )
-        }.getOrDefault(false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLog.put("提取媒体封面失败\n${e.message}", e)
+            false
+        }
     }
 
     override fun getHandler(book: Book): BaseFileBook {
@@ -165,38 +170,15 @@ class DesktopFileBookAccessor(
     }
 
     /**
-     * 同步叶子的下载回退: 本方法要返回 InputStream, 只能阻塞等下载完成。
-     *
-     * 阻塞形态不变, 但**不**自建无父作用域: [parent] 是本页真实请求 Job (取消即停下这次回退),
-     * 没有可归属的请求时 (纯解析入口) 传 null, 本叶自己当根, 不去借页面外的 Job。
-     * [FileBook.downloadRemoteBook] 本身是挂起函数, 挂起链一律直接调它, 不走这条。
+     * 本地文件打开失败时与其余三端共用同一回退链: 按压缩包名重新解包, 再 WebDav 下载。
+     * 首次未命中清掉本地路径缓存, 避免读继续沿用已失效的解析结果。
      */
-    private fun downloadRemoteBookBlocking(book: Book, parent: Job?): Boolean =
-        runBlocking(parent ?: kotlin.coroutines.EmptyCoroutineContext) {
-            FileBook.downloadRemoteBook(book)
-        }
-
-    override fun getBookInputStream(book: Book, parent: Job?): InputStream {
-        // 对齐 app 端 FileBookAccessorImpl.getBookInputStream: 文件失效时回退
-        // "重新解压压缩包" → "下载远程文件", 全失败才抛 FileNotFoundException
-        val inputStream = openLocalFile(book) ?: run {
-            LocalBookLocators.get().removeLocalPathCache(book)
-            val archiveFile = findArchiveFile(book)
-            val webDavUrl = book.getRemoteUrl()
-            if (archiveFile != null) {
-                importFromArchive(archiveFile.toURI().toString(), book.originName, parent) {
-                    it.contains(book.originName)
-                }.firstOrNull()?.let { getBookInputStream(it, parent) }
-            } else if (webDavUrl != null && downloadRemoteBookBlocking(book, parent)) {
-                getBookInputStream(book, parent)
-            } else {
-                null
-            }
-        }
-        if (inputStream != null) return inputStream
-        LocalBookLocators.get().removeLocalPathCache(book)
-        throw FileNotFoundException("${book.bookUrl} 文件不存在")
-    }
+    override fun getBookInputStream(book: Book, parent: Job?): InputStream =
+        openBookInputStreamWithFallbacks(
+            book = book,
+            parent = parent,
+            openLocal = ::openLocalFile,
+        )
 
     /**
      * 打开 bookUrl 指向的本地文件; 引用失效时由 [LocalBookLocators.get().getReadableFileRef]
@@ -206,14 +188,6 @@ class DesktopFileBookAccessor(
         val path = runCatching { LocalBookLocators.get().getReadableFileRef(book) }.getOrNull()
             ?: return null
         return File(path).inputStream()
-    }
-
-    /** 压缩包子书: 在 books 目录按 archiveName 找回原压缩包 (对齐 app 端 `Book.getArchiveUri`)。 */
-    private fun findArchiveFile(book: Book): File? {
-        if (!book.isArchive) return null
-        val name = runCatching { book.archiveName }.getOrNull() ?: return null
-        val dir = effectiveBookSaveDir() ?: return null
-        return File(dir, name).takeIf { it.isFile }
     }
 
     override fun getLastModified(book: Book): Result<Long> {
@@ -263,7 +237,7 @@ class DesktopFileBookAccessor(
         }
         return result
         } finally {
-            runCatching { workDir.deleteRecursively() }
+            ignoreError { workDir.deleteRecursively() }
         }
     }
 
@@ -274,6 +248,31 @@ class DesktopFileBookAccessor(
      * ZIP 内书籍判定复用 [getArchiveFilesName]。
      */
     override fun importLocalFile(uriStr: String): Book = importLocalFile(uriStr, null)
+
+    override suspend fun openTemporaryLocalFile(uriStr: String, parent: kotlinx.coroutines.Job?): Book {
+        val file = resolveLocalFile(uriStr)
+        return FileBookLocalImportShared.openTemporaryLocalFile(
+            accessor = this,
+            fileName = file.name,
+            size = file.length(),
+            lastModified = file.lastModified(),
+            storedRef = desktopStoredLocalRef(file),
+        )
+    }
+
+    override suspend fun persistTransientBookIfNeeded(book: Book, parent: kotlinx.coroutines.Job?): Book {
+        val src = resolveLocalFile(book.bookUrl)
+        if (!TempBookPersistence.isStagedTemporary(src.absolutePath)) return book
+        val fileName = book.originName.ifBlank { src.name }
+        val durable = TempBookPersistence.persist(src.path, fileName, parent)
+        val newRef = desktopStoredLocalRef(File(durable))
+        return book.copy(bookUrl = newRef, origin = newRef)
+    }
+
+    override fun releaseTransientBook(book: Book) {
+        val src = resolveLocalFile(book.bookUrl)
+        TempBookPersistence.deleteStagedTemporary(src.absolutePath)
+    }
 
     override fun importLocalFile(uriStr: String, parent: kotlinx.coroutines.Job?): Book =
         runBlocking(parent ?: kotlin.coroutines.EmptyCoroutineContext) {
@@ -294,18 +293,16 @@ class DesktopFileBookAccessor(
         )
     }
 
-    /** 列出全部非目录条目供导入选书；后缀不支持抛异常，读取失败返回空列表。 */
+    /** 列出全部非目录条目供导入选书；后缀不支持/枚举失败原样抛异常，不得当作空列表。 */
     private fun getArchiveFilesName(archiveFile: File): List<String> {
         ZipArchiveCodec.checkArchive(archiveFile.name)
-        return runCatching {
-            ZipArchiveCodec.getFilesName(archiveFile)
-        }.getOrElse { emptyList() }
+        return ZipArchiveCodec.getFilesName(archiveFile)
     }
 
     override fun deleteBook(book: Book, deleteOriginal: Boolean) {
         // 对齐 app 端 FileBook.deleteBook: 章节缓存与封面在应用私有区, 删不掉不影响用户的源文件,
         // 尽力而为即可; 源文件删不掉则抛出原因 (见 deleteSourceFile), 由上层如实提示。
-        runCatching {
+        ignoreError {
             BookStorageProviders.get().clearCache(book)
             if (!book.coverUrl.isNullOrEmpty()) {
                 FileUtilsBase.delete(desktopResolveStoredRef(book.coverUrl!!).absolutePath)
@@ -458,7 +455,7 @@ class DesktopFileBookAccessor(
     /** 获取合法的文件后缀 (对齐 app 端: 复用 [UrlUtil.getSuffix], 含合法性校验 + "ext" 兜底)。 */
     override fun getUrlSuffix(name: String): String = UrlUtil.getSuffix(name)
 
-    /** 解析 bookUrl 为 [File] (与 LocalEpubResource.jvm.kt 的 resolveLocalFile 逻辑一致)。 */
+    /** 解析 bookUrl 为 [File]，委托 [resolveLocalBookFile]。 */
     private fun resolveLocalFile(bookUrl: String): File = resolveLocalBookFile(bookUrl)
 }
 

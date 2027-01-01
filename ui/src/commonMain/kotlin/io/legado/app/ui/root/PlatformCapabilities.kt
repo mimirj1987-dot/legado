@@ -56,6 +56,9 @@ interface PlatformCapabilities {
      */
     fun onBackUnconsumed() {}
 
+    /** 非主页根栈（如 Android 外部打开单页阅读宿主）显式退出当前宿主，默认空实现。 */
+    fun finishCurrentHost() {}
+
     fun openExternalUrl(url: String)
 
     /**
@@ -206,10 +209,6 @@ interface PlatformCapabilities {
     // Web 服务: 当前访问地址 ("" = 未运行), 开关态与副标题都由它派生
     val webServiceAddress: StateFlow<String> get() = WebServiceAddressState.flow
 
-    // 换封面源弹窗 (对照 app 端 ChangeCoverDialog)
-    fun showChangeCoverDialog(book: Book, onCoverSelected: (String) -> Unit) =
-        unsupported("更换封面源")
-
     // 评论列表对话框 (对照 app 端 ReviewListDialog BottomSheetDialogFragment)
     // 返回 true 表示平台已弹出对话框; false 时调用方回退共享列表页
     fun showReviewListDialog(
@@ -233,6 +232,9 @@ interface PlatformCapabilities {
 
     /** 保存引擎后刷新平台正在使用的朗读配置。 */
     fun onHttpTtsEdited(engine: HttpTTS) = Unit
+
+    /** 朗读引擎配置变更后按最新配置重新选路（仅已运行朗读时由各端重载，未运行不启动）。 */
+    fun onTtsEngineChanged() = Unit
 
     // 触摸滑动阈值 (对照 app 端 ViewConfiguration.get(ctx).scaledTouchSlop), 默认 0
     fun getScaledTouchSlop(): Int = 0
@@ -585,6 +587,14 @@ interface PlatformCapabilities {
      * 桌面 (DesktopSmtc.setAudioFocus = Unit) 同样无申请/归还能力, 拨了等于没拨。
      */
     val audioFocusSupported: Boolean get() = false
+
+    /**
+     * 是否支持选择更新渠道 (其他设置里"更新渠道"条目 gate)。
+     *
+     * 仅 Android/桌面端消费 [PreferKey.updateToVariant] (正式版/beta); iOS/鸿蒙固定检查
+     * multiplatform-test 测试发布, 该选项无意义。
+     */
+    val updateChannelSupported: Boolean get() = false
 
     /**
      * 是否有"预测式返回跟手"能力 (决定其他设置里该开关的显隐)。

@@ -342,6 +342,7 @@ fun TvBoxManageScreen(
                     label = null,
                     placeholder = "https://",
                     singleLine = true,
+                    autoFocus = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
             },

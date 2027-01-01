@@ -66,7 +66,7 @@ data class SavedRef(val value: String)
  * 用户选定的一个文件 (多选入口回传)。
  *
  * [ref] 的形态随端: 安卓是 SAF 文档地址 (`content://`, 交本端导入链使用), 桌面是绝对路径,
- * iOS 是系统复制进沙盒的临时路径, 鸿蒙是应用缓存里的物化路径 —— 各端导入链原样消费自己的形态。
+ * iOS 是系统复制进沙盒临时目录的路径, 鸿蒙是应用缓存里的物化路径。
  * [name] 是文件名 (扩展名判定与提示用): 安卓取提供方显示名, 其余端取回传路径的文件名。
  */
 data class PickedFile(val ref: String, val name: String)

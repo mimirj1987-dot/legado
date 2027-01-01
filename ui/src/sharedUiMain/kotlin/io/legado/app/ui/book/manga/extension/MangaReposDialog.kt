@@ -130,6 +130,7 @@ fun MangaReposDialog(
                     label = repoUrlText,
                     placeholder = "https://",
                     maxLines = 3,
+                    autoFocus = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
             },

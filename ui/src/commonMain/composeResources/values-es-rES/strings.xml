@@ -164,7 +164,6 @@
     <string name="bookshelf_px_0">Lista de recientes</string>
     <string name="bookshelf_px_1">Fecha de actualización</string>
     <string name="bookshelf_px_2">Título del libro</string>
-    <string name="bookshelf_px_3">Ordenar manualmente</string>
     <string name="searchHistory">Historial de búsqueda</string>
     <string name="clear">Limpiar</string>
     <string name="showLine">Divisor de pantalla</string>
@@ -197,6 +196,7 @@
     <string name="paragraph_size">Espacio entre párrafos</string>
     <string name="to_top">Encima</string>
     <string name="selection_to_top">Selection To Top</string>
+    <string name="selection_unpin">Desanclar seleccionados</string>
     <string name="to_bottom">Debajo</string>
     <string name="selection_to_bottom">Selection To Bottom</string>
     <string name="threads_num">Líneas actuales %s</string>
@@ -309,6 +309,7 @@
     <string name="to">Para</string>
     <string name="use_regex">Usando Regex</string>
     <string name="text_indent">Sangría</string>
+    <string name="text_indent_level">Sangría %1$d</string>
     <string name="indent_0">Ninguno</string>
     <string name="indent_1">Sangría con 1 carácter</string>
     <string name="indent_2">Sangría con 2 carácter</string>
@@ -626,6 +627,9 @@
     <string name="assists_key_config">辅助按键配置</string>
     <string name="sys_tts_config">系统tts设置</string>
     <string name="sys_tts_config_summary">打开系统tts设置界面</string>
+    <string name="system_voice">Voz del sistema</string>
+    <string name="system_voice_default">Seguir el valor predeterminado del sistema</string>
+    <string name="system_voice_empty">No se encontraron voces instaladas. Descarga voces en los ajustes del sistema.</string>
     <string name="all_bookmark">Todos los marcadores</string>
     <string name="change_source_batch">批量换源</string>
     <string name="book_type_different">书籍类型不一样</string>

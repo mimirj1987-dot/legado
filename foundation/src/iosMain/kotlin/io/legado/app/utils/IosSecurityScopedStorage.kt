@@ -128,7 +128,10 @@ object IosSecurityScopedStorage {
     fun addDir(url: NSURL, usage: DirUsage): String? {
         val path = url.path ?: return null
         val started = url.startAccessingSecurityScopedResource()
-        if (!started && !isSandboxPath(canonicalPath(path))) return null
+        if (!started && !isSandboxPath(canonicalPath(path))) {
+            AppLog.put("目录访问授权启动失败: $path")
+            return null
+        }
         val bookmark = try {
             bookmarkString(url)
         } finally {
@@ -140,20 +143,16 @@ object IosSecurityScopedStorage {
     }
 
     /**
-     * 登记系统投递来的 security-scoped 外部文件 (文档打开/其他应用投递): 在系统授予的
-     * 有效授权窗口内对**同一 NSURL** 起 scope → 建 minimal bookmark 并入授权表 → 停 scope
-     * (配对释放, 不挂进程寿命)。后续对该文件的全部访问 (导入读取/书籍复制/视频播放) 走
-     * 既有租约机制 ([acquireLease] 解析 bookmark 配对起停), 长期引用不再需要另行持表。
+     * 登记系统投递或原地选择的 security-scoped 外部文件: 在系统授予的有效授权窗口内对**同一 NSURL**
+     * 起 scope → 建 minimal bookmark 并按 [usage] 并入授权表 → 停 scope (配对释放, 不挂进程寿命)。
+     * 后续对该文件的全部访问走既有租约机制 ([acquireLease] 解析 bookmark 配对起停), 长期引用不再需要另行持表。
      *
-     * 登记 [DirUsage.BookTree]: 外部文件的消费方 (文件关联分发/本地书导入) 均按该用途取租约。
-     * 容器内文件 (沙盒 / bundle) 无需 security scope, 直接回传路径、不登记 —— 系统对这类路径
-     * 本就不授予 scope, 也不该把一次投递变成持久授权。
-     *
+     * 容器内文件 (沙盒 / bundle) 无需 security scope, 直接回传路径、不登记。
      * 授权拿不到时如实留痕 (系统未授予 / bookmark 建不出来), 调用方据此按未授权处理。
      *
      * @return 文件的 POSIX 路径 (可直接用于后续访问); 授权无法建立时返回 null
      */
-    fun ingestExternalFile(url: NSURL): String? {
+    fun ingestExternalFile(url: NSURL, usage: DirUsage = DirUsage.BookTree): String? {
         val path = url.path ?: return null
         val target = canonicalPath(path)
         if (isSandboxPath(target)) return path
@@ -170,7 +169,7 @@ object IosSecurityScopedStorage {
             AppLog.put("系统投递的文件无法建立可延续的访问授权: $path")
             return null
         }
-        registerAuthorized(DirUsage.BookTree, target, bookmark)
+        registerAuthorized(usage, target, bookmark)
         return path
     }
 
@@ -232,7 +231,10 @@ object IosSecurityScopedStorage {
 
     /** 在有效 scope 内重建陈旧 bookmark; scope 起不来 (授权已撤销) 返回 null。 */
     private fun renewBookmark(url: NSURL): String? {
-        if (!url.startAccessingSecurityScopedResource()) return null
+        if (!url.startAccessingSecurityScopedResource()) {
+            AppLog.put("重建目录访问授权失败: ${url.path}")
+            return null
+        }
         return try {
             bookmarkString(url)
         } finally {
@@ -260,7 +262,10 @@ object IosSecurityScopedStorage {
     fun setImportRoot(url: NSURL): String? {
         val path = url.path ?: return null
         val started = url.startAccessingSecurityScopedResource()
-        if (!started && !isSandboxPath(canonicalPath(path))) return null
+        if (!started && !isSandboxPath(canonicalPath(path))) {
+            AppLog.put("导入目录访问授权启动失败: $path")
+            return null
+        }
         val bookmark = try {
             bookmarkString(url)
         } finally {
@@ -495,13 +500,19 @@ object IosSecurityScopedStorage {
     /** URL → minimal bookmark 的 Base64 字符串; 失败返回 null。 */
     private fun bookmarkString(url: NSURL): String? = memScoped {
         val err = alloc<ObjCObjectVar<NSError?>>()
-        url.bookmarkDataWithOptions(
+        val data = url.bookmarkDataWithOptions(
             options = NSURLBookmarkCreationMinimalBookmark,
             includingResourceValuesForKeys = null,
             relativeToURL = null,
             error = err.ptr,
         )
-    }?.base64EncodedStringWithOptions(0u)
+        if (data == null) {
+            AppLog.put("目录 bookmark 创建失败: ${url.path}\n${err.value?.localizedDescription}")
+            null
+        } else {
+            data.base64EncodedStringWithOptions(0u)
+        }
+    }
 
     /** Base64 bookmark → (URL, 是否陈旧); 解析失败返回 null。 */
     private fun resolveBookmark(encoded: String): Pair<NSURL, Boolean>? {

@@ -10,6 +10,7 @@ import io.legado.app.model.LrcParser
 import io.legado.app.model.fileBook.FileBookProviders
 import io.legado.app.model.fileBook.RemoteDirAccess
 import io.legado.app.utils.readAllAndClose
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 
 /** 章级手选歌词引用在 [BookChapter.variable] 里的键。 */
@@ -50,13 +51,19 @@ object LocalAudioLyrics {
 
     /** 按引用读取一份歌词文本; 读不到返回 null。 */
     suspend fun readText(ref: String): String? = withContext(IoDispatcher) {
-        runCatching {
+        try {
             // 引用形态决定打开方式: 远程目录书的侧车走远程文件客户端, 其余走书籍访问器的本地文件入口
-            val stream = if (RemoteDirAccess.isRemoteRef(ref)) RemoteDirAccess.openFile(ref)
-            else FileBookProviders.get().openLocalFileRef(ref)
-            stream?.readAllAndClose()?.decodeToString()
-        }.getOrNull()?.takeIf { it.isNotBlank() }
-    }
+            if (RemoteDirAccess.isRemoteRef(ref)) {
+                RemoteDirAccess.readBytes(ref).decodeToString()
+            } else {
+                FileBookProviders.get().openLocalFileRef(ref)?.readAllAndClose()?.decodeToString()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+    }?.takeIf { it.isNotBlank() }
 
     private fun parseText(text: String?): Lrc? {
         val raw = text?.takeIf { it.isNotBlank() } ?: return null

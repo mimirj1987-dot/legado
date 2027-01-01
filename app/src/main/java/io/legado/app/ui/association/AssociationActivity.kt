@@ -1,5 +1,6 @@
 package io.legado.app.ui.association
 
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -27,7 +28,10 @@ import io.legado.app.ui.file.registerHandleFile
 import io.legado.app.ui.root.PlatformCapabilities
 import io.legado.app.ui.root.PlatformCapabilityProviders
 import io.legado.app.ui.widget.dialog.WaitDialog
+import io.legado.app.utils.printOnDebug
 import io.legado.app.utils.startActivity
+import io.legado.app.utils.toastOnUi
+import kotlinx.coroutines.CancellationException
 
 /**
  * legado:// / yuedu:// deep link + 文件关联透明壳 Activity (对照 master AssociationActivity):
@@ -65,22 +69,32 @@ class AssociationActivity : BaseComposeActivity(theme = Theme.Transparent, image
                 override fun exitApplication() = finish()
 
                 override fun openExternalUrl(url: String) {
-                    runCatching {
+                    try {
                         startActivity(
                             Intent(Intent.ACTION_VIEW, url.toUri()).apply {
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
                         )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        this@AssociationActivity.toastOnUi(e.localizedMessage ?: "open url error")
+                        e.printOnDebug()
                     }
                 }
 
                 override fun shareText(text: String) {
-                    runCatching {
+                    try {
                         val intent = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
                             putExtra(Intent.EXTRA_TEXT, text)
                         }
                         startActivity(Intent.createChooser(intent, null))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        this@AssociationActivity.toastOnUi(e.localizedMessage ?: "share error")
+                        e.printOnDebug()
                     }
                 }
             }
@@ -118,18 +132,23 @@ class AssociationActivity : BaseComposeActivity(theme = Theme.Transparent, image
 
             override fun openExternalUrl(url: String) {
                 val context = LifecycleHelp.currentActivity ?: return
-                runCatching {
+                try {
                     context.startActivity(
                         Intent(Intent.ACTION_VIEW, url.toUri()).apply {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
                     )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    context.toastOnUi(e.localizedMessage ?: "open url error")
+                    e.printOnDebug()
                 }
             }
 
             override fun shareText(text: String) {
                 val context = LifecycleHelp.currentActivity ?: return
-                runCatching {
+                try {
                     context.startActivity(
                         Intent.createChooser(
                             Intent(Intent.ACTION_SEND).apply {
@@ -139,6 +158,11 @@ class AssociationActivity : BaseComposeActivity(theme = Theme.Transparent, image
                             null
                         )
                     )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    context.toastOnUi(e.localizedMessage ?: "share error")
+                    e.printOnDebug()
                 }
             }
         }
@@ -192,12 +216,14 @@ class AssociationActivity : BaseComposeActivity(theme = Theme.Transparent, image
             }
         }
 
-        // 待交打开结果: 按文件请求 key 归属, 每条独立分发/消费; 计入宿主收尾不丢
-        importSessionHolder.pendingOpenRoutes.forEach { (sourceKey, openRoute) ->
+        // 待交打开结果: 先向 MainActivity 接力只读权限再投递路由，避免壳先 finish 导致权限撤回
+        importSessionHolder.pendingOpenRoutes.forEach { (sourceKey, pending) ->
             key(sourceKey) {
-                LaunchedEffect(sourceKey, openRoute) {
-                    LaunchRequestBus.dispatch(openRoute)
-                    if (openRoute.asRoot) startActivity<MainActivity>()
+                LaunchedEffect(sourceKey, pending) {
+                    if (pending.request.asRoot || pending.grantUri != null) {
+                        startMainActivity(pending.grantUri)
+                    }
+                    LaunchRequestBus.dispatch(pending.request)
                     importSessionHolder.consumeOpenRoute(sourceKey)
                 }
             }
@@ -300,15 +326,14 @@ class AssociationActivity : BaseComposeActivity(theme = Theme.Transparent, image
         // [videoDirectTarget]/[audioDirectTarget] (shared VideoDirect/AudioDirect 各一份);
         // asRoot = 书架不进栈, back 即退调用方。
         intent.videoDirectTarget()?.let { target ->
-            // 视频真实分发只结清它本条; 壳里还有其他在途工作 (已接纳导入等) 不能连带收掉
+            startMainActivity(intent.data)
             LaunchRequestBus.dispatch(LaunchRequest.OpenRoute(AppRoute.VideoPlay(target), asRoot = true))
-            startActivity<MainActivity>()
             maybeFinish()
             return
         }
         intent.audioDirectTarget()?.let { target ->
+            startMainActivity(intent.data)
             LaunchRequestBus.dispatch(LaunchRequest.OpenRoute(target, asRoot = true))
-            startActivity<MainActivity>()
             maybeFinish()
             return
         }
@@ -346,6 +371,15 @@ class AssociationActivity : BaseComposeActivity(theme = Theme.Transparent, image
     private fun startFileImport(uri: Uri, isShellHost: Boolean) {
         // 执行器与 Job 归 VM: 配置重建只换 Activity, 不取消读取/权限/选择阶段
         importSessionHolder.startFileImport(uri, isShellHost)
+    }
+
+    private fun startMainActivity(grantUri: Uri? = null) {
+        val mainIntent = Intent(this, MainActivity::class.java)
+        if (grantUri != null && grantUri.scheme == "content") {
+            mainIntent.clipData = ClipData.newRawUri(null, grantUri)
+            mainIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(mainIntent)
     }
 
 }

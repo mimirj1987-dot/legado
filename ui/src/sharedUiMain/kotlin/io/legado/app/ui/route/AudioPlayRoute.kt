@@ -24,23 +24,19 @@ import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
-import io.legado.app.constant.AppLog
-import io.legado.app.constant.BookType
 import io.legado.app.constant.PreferKey
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Bookmark
-import io.legado.app.help.IntentData
-import io.legado.app.help.book.delBookCore
 import io.legado.app.help.book.isLocal
-import io.legado.app.help.book.isMediaDirBook
+import io.legado.app.help.book.isNotShelf
 import io.legado.app.help.book.isAudio
-import io.legado.app.help.book.removeType
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.showSourceLogin
 import io.legado.app.model.AudioPlayShared
 import io.legado.app.model.audio.AUDIO_LRC_REF_VARIABLE
+import io.legado.app.model.session.sessionCopy
 import io.legado.app.model.audio.LocalAudioLyrics
 import io.legado.app.model.AudioPlayCommanders
 import io.legado.app.model.audio.AudioLyricOverlay
@@ -53,12 +49,11 @@ import io.legado.app.ui.book.audio.AudioPlayScreenModel
 import io.legado.app.ui.book.audio.AudioPlaySidePanelKind
 import io.legado.app.ui.book.audio.AudioPlayUiEvent
 import io.legado.app.ui.book.bookmark.BookmarkDialog
-import io.legado.app.ui.book.manage.ShelfDeleteConfirmDialog
-import io.legado.app.ui.book.manage.ShelfDeleteRequest
-import io.legado.app.ui.book.manage.confirmShelfDelete
-import io.legado.app.ui.book.manage.startShelfDelete
-import io.legado.app.ui.compose.component.AlertButton
-import io.legado.app.ui.compose.component.AppAlertDialog
+import io.legado.app.ui.book.manage.UnshelvedBookExitDialog
+import io.legado.app.ui.book.manage.addUnshelvedToShelf
+import io.legado.app.ui.book.manage.discardUnshelvedAndExit
+import io.legado.app.ui.book.manage.exitRoute
+import io.legado.app.ui.compose.platform.AppBackHandler
 import io.legado.app.ui.compose.platform.AppShortcutHandler
 import io.legado.app.ui.compose.platform.MediaKeyLongPressState
 import io.legado.app.ui.compose.platform.hasActiveBackLayer
@@ -79,6 +74,8 @@ import io.legado.app.ui.root.RouteResultPayload
 import io.legado.app.ui.root.RouteResults
 import io.legado.app.ui.root.ScreenModelStore
 import io.legado.app.ui.root.asBook
+import io.legado.app.ui.root.BookContentKey
+import io.legado.app.ui.root.ChapterSelection
 import io.legado.app.ui.root.contentKey
 import io.legado.app.ui.root.rememberSharedCoverDestinationBinding
 import io.legado.app.ui.root.FileFilter
@@ -88,8 +85,6 @@ import io.legado.app.help.toast.Toasters
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import legado.ui.generated.resources.Res
-import legado.ui.generated.resources.add_to_bookshelf
-import legado.ui.generated.resources.check_add_bookshelf
 import legado.ui.generated.resources.no
 import legado.ui.generated.resources.yes
 import org.jetbrains.compose.resources.stringResource
@@ -121,6 +116,9 @@ fun AudioPlayRoute(
 
     val screenModel = screenModelStore.getOrCreateTyped(entry) { AudioPlayScreenModel() }
     val state by screenModel.state.collectAsState()
+    // 播放器现行书 (换源/编辑后由内容会话镜像更新): 本页入口快照只作兜底
+    val playingBook by AudioPlayShared.currentBook.collectAsState()
+    val pageBook = screenModel.pageBook ?: playingBook?.takeIf(screenModel::isAcceptedContent) ?: book
     val platform = AudioPlayPlatformProviders.getOrNull()
     val scope = rememberCoroutineScope()
 
@@ -191,20 +189,33 @@ fun AudioPlayRoute(
     // 目标与定位一起交模型: 换书/同书新定位/同书无定位由模型按冻结内容键分类,
     // 定位统一在目标目录提交后才施加 (未就绪时只暂存最新一次, 不另发定位路径)。
     // 直投目标无书无目录, 直接交模型把地址送播放会话。
-    LaunchedEffect(route) {
-        val bookTarget = bookRoute
-        val directTarget = directRoute
-        when {
-            bookTarget != null -> screenModel.acceptRouteContent(
+    suspend fun acceptTarget(r: AppRoute) {
+        when (val bookTarget = r as? AppRoute.AudioPlay) {
+            null -> (r as? AppRoute.AudioDirect)?.let { screenModel.acceptDirect(it) }
+            else -> screenModel.acceptRouteContent(
                 book = bookTarget.book,
                 key = bookTarget.book.contentKey,
-                chapterIndex = bookTarget.tocChapterIndex ?: bookTarget.chapterIndex,
-                chapterPos = bookTarget.tocChapterPos ?: bookTarget.chapterPos,
-                tocChapter = bookTarget.tocChapterIndex != null,
+                chapterIndex = bookTarget.chapterIndex,
+                chapterPos = bookTarget.chapterPos,
+                tocSelection = bookTarget.tocSelection,
             )
-
-            directTarget != null -> screenModel.acceptDirect(directTarget)
         }
+    }
+    // 首次按自身参数执行; 之后每次复用导航都执行 (对照 onNewIntent), 参数相同的再次选择
+    // 不能因为值相等被丢掉
+    LaunchedEffect(Unit) {
+        if (!screenModel.hasAcceptedRouteContent) acceptTarget(route)
+        navigator.newIntentsFor(entry.id).collect { intent -> acceptTarget(intent) }
+    }
+
+    // 当前书跟随 (换源/编辑/对账后): 只更新本 entry 的冷恢复种子与页面展示,
+    // 不重建页面、不发新导航 (entryId/转场 token 不变); 不是本页已接纳的内容不跟随
+    // (如播放中的 A 仍在而刚打开 B 页, 不能让 B 的种子指向 A)
+    LaunchedEffect(playingBook) {
+        val fresh = playingBook ?: return@LaunchedEffect
+        if (!screenModel.isAcceptedContent(fresh)) return@LaunchedEffect
+        navigator.updateBookRef(entry.id, fresh.sessionCopy().toRouteRef())
+        screenModel.dispatch(AudioPlayUiEvent.UpdateBook(fresh))
     }
 
     // 退出音频页: 落库进度 + 通知书架刷新 (对齐阅读器/视频/漫画行为, 回归 2026-08)。
@@ -233,14 +244,11 @@ fun AudioPlayRoute(
                     }
 
                     else -> {
-                        // 改名/换源后返回: 用库里最新快照刷新标题与书源入口, 不重启动装载
-                        val bookUrl = AudioPlayShared.book?.bookUrl ?: return@collect
-                        val fresh = withContext(IoDispatcher) {
-                            AppDbProviders.get().bookDao.getBook(bookUrl)
-                        } ?: return@collect
-                        AudioPlayShared.book = fresh
-                        AudioPlayShared.bookSource = AudioPlayShared.bookSourceOf(fresh)
-                        screenModel.dispatch(AudioPlayUiEvent.UpdateBook(fresh))
+                        // 详情页的改名/换源已落在内容会话状态上 (本页镜像随会话更新),
+                        // 只用本页已接纳内容的快照刷新标题与书源入口, 不重新查库/不重启动装载
+                        AudioPlayShared.book?.takeIf { screenModel.isAcceptedContent(it) }?.let { fresh ->
+                            screenModel.dispatch(AudioPlayUiEvent.UpdateBook(fresh))
+                        }
                     }
                 }
 
@@ -249,10 +257,10 @@ fun AudioPlayRoute(
                     val source =
                         (result.payload as? RouteResultPayload.BookSourceEdit)?.source
                             ?: return@collect
-                    AudioPlayShared.bookSource = source
-                    screenModel.dispatch(
-                        AudioPlayUiEvent.UpdateInShelf(AudioPlayShared.inBookshelf)
-                    )
+                    val current = screenModel.pageBook ?: return@collect
+                    if (current.origin != source.bookSourceUrl) return@collect
+                    if (AudioPlayShared.book?.origin == current.origin) AudioPlayShared.bookSource = source
+                    screenModel.dispatch(AudioPlayUiEvent.UpdateBook(current))
                 }
             }
         }
@@ -274,30 +282,7 @@ fun AudioPlayRoute(
 
     // 退出加书架确认弹窗 (对照 Activity.finish: !inBookshelf 时弹确认)
     var showAddToShelfDialog by remember { mutableStateOf(false) }
-    // 不放入书架时的移出确认 (可删源本地书带勾选, 与详情页下架共用同一套)
-    var shelfDeleteRequest by remember { mutableStateOf<ShelfDeleteRequest?>(null) }
-    // 移出完成: 退出音频页 (完成之后才出栈)
-    val exitAfterRemove: (Boolean?) -> Unit = {
-        AudioPlayShared.inBookshelf = false
-        navigator.pop()
-    }
-    // 未入架临时书清理: 只移出记录, 不碰源文件
-    val removeSilentlyAndExit: () -> Unit = {
-        scope.launch(IoDispatcher) {
-            runCatching { AudioPlayShared.book?.delBookCore() }
-                .onFailure { AppLog.put("移出书架失败\n${it.message}", it) }
-            exitAfterRemove(null)
-        }
-    }
-    // 不放入书架: 本地书先按需选是否删源文件再移出; 网文没有源文件可选, 直接移出记录
-    val removeFromShelfAndExit: () -> Unit = {
-        val target = AudioPlayShared.book
-        if (target != null && target.isLocal && !target.isMediaDirBook) {
-            shelfDeleteRequest = startShelfDelete(target, exitAfterRemove)
-        } else {
-            removeSilentlyAndExit()
-        }
-    }
+    var unshelvedExitBusy by remember { mutableStateOf(false) }
 
     // 宽屏右侧面板 (评论/目录共用, 互斥显示): 窗口宽 ≥DesignTokens.wideScreenMinWidth 启用
     // (官方 Compact/Medium 分界, 与主界面 NavRail/音频页并排同源);
@@ -322,40 +307,53 @@ fun AudioPlayRoute(
 
     // 退出处理 (对照 Activity.finish); 面板打开时先关面板 (Esc/返回/标题栏返回统一路径)
     val onBack: () -> Unit = {
-        if (panelKind != null) {
-            panelKind = null
-        } else if (directRoute != null) {
-            // 直投无书可加架/移出, 直接退出页面 (会话按播放态继续)
-            navigator.pop()
-        } else if (state.inShelf) {
-            navigator.pop()
-        } else if (!AppConfigProviders.get().showAddToShelfAlert) {
-            // 不弹确认, 直接移出并退出
-            removeSilentlyAndExit()
-        } else {
-            showAddToShelfDialog = true
+        if (!unshelvedExitBusy) {
+            if (panelKind != null) {
+                panelKind = null
+            } else if (directRoute != null) {
+                // 直投无书可加架/移出, 直接退出页面 (会话按播放态继续)
+                exitRoute(navigator)
+            } else {
+                val book = screenModel.pageBook
+                if (book == null || !book.isNotShelf) {
+                    exitRoute(navigator)
+                } else if (!AppConfigProviders.get().showAddToShelfAlert) {
+                    unshelvedExitBusy = true
+                    AudioPlayShared.stop()
+                    book.sessionCopy().discardUnshelvedAndExit(
+                        navigator = navigator,
+                        onFinished = { unshelvedExitBusy = false },
+                    )
+                } else {
+                    showAddToShelfDialog = true
+                }
+            }
         }
     }
+    AppBackHandler(enabled = isTopEntry) { onBack() }
 
     // 本地音频书才提供章级手选歌词: 只存文件引用, 读不到/清掉后按无手选处理
-    val pickLrc: (() -> Unit)? = if (directRoute == null && (AudioPlayShared.book ?: book)?.let {
+    val pickLrc: (() -> Unit)? = if (directRoute == null && (AudioPlayShared.book ?: pageBook)?.let {
             it.isLocal && it.isAudio
         } == true
     ) {
         {
             scope.launch {
+                // 选择器前在门内固定书身份与章址: 取文件期间自动续章不回写当前播放章
+                val target = AudioPlayShared.freezeChapterVariableTarget() ?: return@launch
                 val ref = withContext(IoDispatcher) {
                     PlatformServiceProviders.get().files.pickFile(
                         FileFilter(extensions = listOf("lrc"))
                     )
                 } ?: return@launch
-                val currentBook = AudioPlayShared.book ?: return@launch
-                val chapter = AudioPlayShared.durChapter ?: return@launch
-                chapter.putVariable(AUDIO_LRC_REF_VARIABLE, ref)
-                AudioPlayShared.saveChapterVariable(chapter)
-                val lrc = LocalAudioLyrics.resolve(currentBook, chapter)
-                AudioPlayShared.durLrc.value = lrc?.takeIf { it.lines.isNotEmpty() }
-                if (lrc == null) Toasters.get().toast("歌词文件读取失败")
+                val (book, chapter) = AudioPlayShared.saveChapterVariable(
+                    target, AUDIO_LRC_REF_VARIABLE, ref
+                ) ?: return@launch
+                // 解析在门外进行, 发布前确认目标仍是当前章
+                val lrc = LocalAudioLyrics.resolve(book, chapter)
+                if (AudioPlayShared.publishChapterLrc(target, lrc) && lrc == null) {
+                    Toasters.get().toast("歌词文件读取失败")
+                }
             }
         }
     } else null
@@ -515,7 +513,7 @@ fun AudioPlayRoute(
 
     // 状态里的封面地址由异步初始化写入, 为空时回落到本次进入携带的书籍快照封面:
     // 共享封面端点以"封面非空"为建立条件, 端点晚建会把共享转场推迟到封面地址到达之后
-    val fallbackCover = book?.audioCoverFallback()
+    val fallbackCover = pageBook?.audioCoverFallback()
     val pageState = if (state.coverUrl.isNullOrBlank() && fallbackCover != null) {
         state.copy(coverUrl = fallbackCover)
     } else {
@@ -529,38 +527,20 @@ fun AudioPlayRoute(
         onBack = onBack,
         // 点顶栏标题进书籍详情 (对照 app 端 AudioPlayActivity 的顶栏标题点击)
         onOpenBookInfo = bookInfo@{
-            val infoBook = book ?: return@bookInfo
+            val infoBook = pageBook ?: return@bookInfo
             navigator.push(
-                AppRoute.BookInfo(infoBook.toRouteRef()),
+                AppRoute.BookInfo(infoBook.sessionCopy().toRouteRef()),
                 resultKey = RouteResults.BOOK_INFO,
             )
         },
         onOpenToc = toc@{
-            val tocBook = (AudioPlayShared.book ?: book) ?: return@toc
-            // 对照 app 端 AudioPlayActivity.openChapterList: 未加书架的书目录不落库, 走内存传递。
-            // 宽屏面板与窄屏弹窗共用同一数据源 (IntentData.chapterList), 两个分支都要传,
-            // 否则 TocScreenModel 只能读 DB (未加书架书目录不在 DB) → 目录空白。
-            val openToc = {
-                IntentData.chapterList = AudioPlayShared.chapterList
+            scope.launch {
+                if (!screenModel.ensureChapterList()) return@launch
                 if (sidePanelWidth > 0.dp) {
-                    // 宽屏: 右侧面板 (互斥: 直接覆盖评论面板)
                     panelKind = AudioPlaySidePanelKind.TOC
                 } else {
-                    // 窄屏: 全高底部弹窗 (对照阅读页 ReaderDialogEvent.Toc → TocDialogHost;
-                    // 原 push Toc 全屏路由, 迁移后选章经 onOpenChapter 直接处理, 不再走 RouteResults.TOC 回传)
                     showTocDialog = true
                 }
-            }
-            if (AudioPlayShared.chapterList.isNullOrEmpty()) {
-                // 首次点目录可能早于 Init 异步目录加载完成 (对照原版 initData 的 upBook
-                // 挂起语义: 打开目录前目录必已就绪) → 先等目录齐 (内存→DB→回源) 再开面板/弹窗,
-                // 否则未入架书目录空白 (且回源失败时仍可读 DB 兜底)
-                scope.launch {
-                    screenModel.ensureChapterList(tocBook)
-                    openToc()
-                }
-            } else {
-                openToc()
             }
         },
         onOpenBookSourceEdit = { sourceUrl ->
@@ -572,7 +552,7 @@ fun AudioPlayRoute(
         onOpenReview = openReview@{
             // 目录未加载 (chapter 空) 时静默无反应
             val chapter = AudioPlayShared.durChapter ?: return@openReview
-            val reviewBook = book ?: return@openReview
+            val reviewBook = pageBook ?: return@openReview
             if (sidePanelWidth > 0.dp) {
                 // 宽屏: 右侧面板 (互斥: 直接覆盖目录面板)
                 panelKind = AudioPlaySidePanelKind.REVIEW
@@ -585,9 +565,9 @@ fun AudioPlayRoute(
             val cover = pageState.coverUrl
             if (!cover.isNullOrBlank()) {
                 val sourceBook = if (state.coverUrl.isNullOrBlank()) {
-                    book
+                    pageBook
                 } else {
-                    AudioPlayShared.book ?: book
+                    AudioPlayShared.book ?: pageBook
                 } ?: return@cover
                 navigator.showOverlay(
                     AppOverlay.Dialog(
@@ -611,22 +591,24 @@ fun AudioPlayRoute(
         sidePanelSlot = sidePanelSlot@{ kind ->
             when (kind) {
                 AudioPlaySidePanelKind.TOC -> {
-                    val tocBook = (AudioPlayShared.book ?: book) ?: return@sidePanelSlot
+                    val tocBook = pageBook ?: return@sidePanelSlot
                     TocContent(
                     // 播放器现行书籍优先 (同换源弹窗口径): 换源后 route 快照的 bookUrl 已被删行,
                     // 按它查库只会空白; 进度/totalChapterNum 也停在进页时的旧值 (目录会被截断)
                     book = tocBook,
                     navigator = navigator,
                     onBack = { panelKind = null },
-                    onOpenChapter = { _, index, _, _, _ ->
-                        // 对照 RouteResults.TOC 回传三态分支 (目录面板 pos 恒 0):
-                        // 章节变 → skipTo(index, 0); 同章 → skipTo 重开
-                        // 越界 (如模拟追读锁定章节) 时保持面板打开允许重选
-                        // (对照原版 TocActivity 返回后用户仍停留在目录页可重选)
-                        // 来源参数忽略: 播放器内面板不经 Toc payload 回传
-                        if (index in 0..<AudioPlayShared.simulatedChapterSize) {
-                            panelKind = null
-                            AudioPlayShared.skipTo(index, 0)
+                    onOpenChapter = { chapter, _, pos, _, _ ->
+                        // 章址在点击时冻结: 只按真实章址定位 (由模型在内容会话目录里核对),
+                        // 章址不在当前目录即拒绝该次选择, 不退回列表里的旧序号
+                        val chapterUrl = chapter?.url
+                        if (chapterUrl != null) {
+                            val selection = ChapterSelection(BookContentKey(tocBook.bookUrl, tocBook.origin), chapterUrl, pos)
+                            scope.launch {
+                                if (screenModel.selectTocChapter(selection)) {
+                                    panelKind = null
+                                }
+                            }
                         }
                     },
                 )
@@ -635,7 +617,7 @@ fun AudioPlayRoute(
                 AudioPlaySidePanelKind.REVIEW -> {
                     // 目录未加载 (durChapter 空) 时面板留空 (入口处已拦, 双保险)
                     val chapter = AudioPlayShared.durChapter
-                    val reviewBook = (AudioPlayShared.book ?: book)
+                    val reviewBook = (AudioPlayShared.book ?: pageBook)
                     if (chapter != null && reviewBook != null) {
                         ReviewListContent(
                             book = reviewBook,
@@ -670,68 +652,51 @@ fun AudioPlayRoute(
 
     // 退出加书架确认弹窗 (对照 Activity.finish alert)
     if (showAddToShelfDialog) {
-        val bookName = AudioPlayShared.book?.name ?: ""
-        AppAlertDialog(
-            onDismissRequest = { showAddToShelfDialog = false },
-            title = stringResource(Res.string.add_to_bookshelf),
-            message = stringResource(Res.string.check_add_bookshelf, bookName),
-            okButton = AlertButton(text = stringResource(Res.string.yes)) {
-                // 放入书架: save book + insert chapters + set inBookshelf (对照 Activity okButton)
-                scope.launch(IoDispatcher) {
-                    AudioPlayShared.book?.let { b ->
-                        b.removeType(BookType.notShelf)
-                        val bookDao = AppDbProviders.get().bookDao
-                        if (bookDao.has(b.bookUrl)) {
-                            bookDao.update(b)
-                        } else {
-                            bookDao.insert(b)
-                        }
-                        AudioPlayShared.chapterList?.let { chapters ->
-                            AppDbProviders.get().bookChapterDao.insert(*chapters.toTypedArray())
-                        }
-                        AudioPlayShared.inBookshelf = true
+        pageBook?.let { book ->
+            UnshelvedBookExitDialog(
+                bookName = book.name,
+                busy = unshelvedExitBusy,
+                onDismissRequest = { showAddToShelfDialog = false },
+                onAddToShelf = {
+                    unshelvedExitBusy = true
+                    book.sessionCopy().addUnshelvedToShelf(scope) { ok ->
+                        unshelvedExitBusy = false
+                        if (ok) showAddToShelfDialog = false
                     }
-                    navigator.pop(RouteResultPayload.Ok)
-                }
-            },
-            cancelButton = AlertButton(text = stringResource(Res.string.no)) {
-                // 不放入书架: 移出并退出 (对照 Activity noButton)
-                removeFromShelfAndExit()
-            },
-        )
+                },
+                onCancelExit = {
+                    unshelvedExitBusy = true
+                    AudioPlayShared.stop()
+                    book.sessionCopy().discardUnshelvedAndExit(
+                        navigator = navigator,
+                        onBeforeExit = { showAddToShelfDialog = false },
+                        onFinished = { unshelvedExitBusy = false },
+                    )
+                },
+            )
+        }
     }
 
-    // 移出书架确认框 (可删源本地书带"删除源文件"勾选)
-    ShelfDeleteConfirmDialog(
-        request = shelfDeleteRequest,
-        onConfirm = { target, deleteOriginal ->
-            shelfDeleteRequest = null
-            // 勾选值已定: 交平台移出记录 + 按勾选删源文件, 完成后退出音频页
-            confirmShelfDelete(target, deleteOriginal, exitAfterRemove)
-        },
-        onDismiss = { shelfDeleteRequest = null },
-    )
-
     // 目录弹窗 (对照阅读页 ReaderDialogEvent.Toc → TocDialogHost 全高底部弹窗;
-    // 选章三态跳转对齐原 RouteResults.TOC 回传消费 (章节变 → skipTo; 同章不同 pos>0 →
-    // adjustProgress; pos=0 → skipTo 重开), 关闭由宿主回调处理)
+    // 选章三态 (章节变 → skipTo; 同章不同 pos>0 → adjustProgress; pos=0 → skipTo 重开),
+    // 关闭由宿主回调处理)
     if (showTocDialog) {
-        val tocBook = AudioPlayShared.book ?: book
+        val tocBook = pageBook
         if (tocBook != null) {
             TocDialogHost(
             // 同上: 播放器现行书籍优先, 不用进页时的 route 快照
             book = tocBook,
             navigator = navigator,
-            onOpenChapter = { _, index, pos, _ ->
-                showTocDialog = false
-                when {
-                    index != AudioPlayShared.durChapterIndex ->
-                        AudioPlayShared.skipTo(index, pos)
-
-                    pos > 0 && pos != AudioPlayShared.durChapterPos ->
-                        AudioPlayShared.adjustProgress(pos)
-
-                    pos == 0 -> AudioPlayShared.skipTo(index)
+            onOpenChapter = { chapter, _, pos, _ ->
+                // 同上: 章址在点击时冻结, 由模型在内容会话目录里核对后写入/定位
+                val chapterUrl = chapter?.url
+                if (chapterUrl != null) {
+                    val selection = ChapterSelection(BookContentKey(tocBook.bookUrl, tocBook.origin), chapterUrl, pos)
+                    scope.launch {
+                        if (screenModel.selectTocChapter(selection)) {
+                            showTocDialog = false
+                        }
+                    }
                 }
             },
             onDismiss = { showTocDialog = false },

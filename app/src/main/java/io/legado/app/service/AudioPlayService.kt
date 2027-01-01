@@ -26,6 +26,7 @@ import io.legado.app.constant.IntentAction
 import io.legado.app.constant.NotificationId
 import io.legado.app.constant.Status
 import io.legado.app.help.config.AppConfig
+import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.exoplayer.ExoPlayerHelper
 import io.legado.app.help.i18n.androidAppString
 import io.legado.app.help.media.AudioFocusController
@@ -57,9 +58,11 @@ import io.legado.app.utils.toastOnUi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 音频播放服务 (播放会话的 Android 宿主)。
@@ -326,17 +329,20 @@ class AudioPlayService : BaseService(), AudioPlaySessionHost {
      * (见 [getMediaItem]); playWhenReady 已由会话置好。
      */
     override suspend fun startPlayback(request: AudioPlayRequest) {
-        val analyzeUrl = AnalyzeUrl(
-            request.url,
-            source = request.bookSource,
-            ruleData = request.book,
-            chapter = request.chapter,
-            coroutineContext = currentCoroutineContext()
-        )
-        // MediaItem.mediaId 是本轮真实装源身份; READY 适配器按当前 item 的 id 回传 tagged readiness。
-        val mediaItem = analyzeUrl.getMediaItem().buildUpon()
-            .setMediaId(request.id.toString())
-            .build()
+        val mediaItem = withContext(IoDispatcher) {
+            val analyzeUrl = AnalyzeUrl(
+                request.url,
+                source = request.bookSource,
+                ruleData = request.book,
+                chapter = request.chapter,
+                coroutineContext = currentCoroutineContext()
+            )
+            // MediaItem.mediaId 是本轮真实装源身份; READY 适配器按当前 item 的 id 回传 tagged readiness。
+            analyzeUrl.getMediaItem().buildUpon()
+                .setMediaId(request.id.toString())
+                .build()
+        }
+        currentCoroutineContext().ensureActive()
         exoPlayer.setMediaItem(mediaItem)
         exoPlayer.seekTo(request.positionMs.toLong())
         exoPlayer.prepare()
@@ -364,7 +370,7 @@ class AudioPlayService : BaseService(), AudioPlaySessionHost {
         lyricOverlayHost.attach()
         armLyricOverlayWatch()
         armLrcWatch()
-        upMediaSessionPlaybackState(PlaybackStateCompat.STATE_PLAYING)
+        upMediaSessionPlaybackState()
         loadCover(AudioPlay.durCoverUrl)
     }
 
@@ -391,9 +397,7 @@ class AudioPlayService : BaseService(), AudioPlaySessionHost {
 
     /** 播放态变化后刷 MediaSession 与通知 (位置由 MediaSession 自己从引擎读, 不用入参)。 */
     override fun onSessionSync(positionMs: Long?) {
-        upMediaSessionPlaybackState(
-            if (pause) PlaybackStateCompat.STATE_PAUSED else PlaybackStateCompat.STATE_PLAYING
-        )
+        upMediaSessionPlaybackState()
         upMediaMetadata()
         upAudioPlayNotification()
     }
@@ -443,11 +447,26 @@ class AudioPlayService : BaseService(), AudioPlaySessionHost {
         }
     }
 
+    private fun upMediaSessionPlaybackState() {
+        upMediaSessionPlaybackState(
+            when (AudioPlayShared.status) {
+                Status.PLAY -> PlaybackStateCompat.STATE_PLAYING
+                Status.LOADING -> PlaybackStateCompat.STATE_BUFFERING
+                Status.PAUSE -> PlaybackStateCompat.STATE_PAUSED
+                else -> PlaybackStateCompat.STATE_STOPPED
+            }
+        )
+    }
+
     private fun upMediaSessionPlaybackState(state: Int) {
         mediaSessionCompat?.setPlaybackState(
             PlaybackStateCompat.Builder()
                 .setActions(MEDIA_SESSION_ACTIONS)
-                .setState(state, exoPlayer.currentPosition, 1f)
+                .setState(
+                    state,
+                    exoPlayer.currentPosition,
+                    if (state == PlaybackStateCompat.STATE_PLAYING) 1f else 0f
+                )
                 .setBufferedPosition(exoPlayer.bufferedPosition)
                 // 媒体卡片 (Android 13+) 的按钮顺序 = 自定义动作的添加顺序 (先添加的排最左):
                 // 歌词在左、停止在右, 与通知栏动作顺序 (见 createNotification) 同一口径
@@ -555,12 +574,7 @@ class AudioPlayService : BaseService(), AudioPlaySessionHost {
         lyricOverlayWatchJob?.cancel()
         lyricOverlayWatchJob = lifecycleScope.launch {
             AudioLyricOverlay.enabled.drop(1).collect {
-                val state = when (AudioPlayShared.status) {
-                    Status.PLAY -> PlaybackStateCompat.STATE_PLAYING
-                    Status.PAUSE -> PlaybackStateCompat.STATE_PAUSED
-                    else -> PlaybackStateCompat.STATE_STOPPED
-                }
-                upMediaSessionPlaybackState(state)
+                upMediaSessionPlaybackState()
                 upAudioPlayNotification()
             }
         }

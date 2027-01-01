@@ -1,6 +1,8 @@
 package io.legado.desktop.model.fileBook
 
 import io.legado.app.constant.AppLog
+import io.legado.app.utils.ignoreError
+import kotlinx.coroutines.CancellationException
 import io.legado.app.data.entities.Book
 import io.legado.app.help.book.BookImageStorageProviders
 import io.legado.app.help.book.LocalBookLocators
@@ -52,27 +54,27 @@ object DesktopPdfRenderPort : PdfRenderPort {
         }
 
     /**
-     * 打开 [book] 对应的 PDF 文档; 失败返回 false 时文档与渲染器都不发布, 仍停在未打开状态
-     * (骨架据此按"书籍导入异常"处理; 半开状态会让旧文档的渲染结果被当成新书内容)。
+     * 打开 [book] 对应的 PDF 文档; 成功返回 [Result.success], 失败返回携带原始异常的 [Result.failure]。
+     * 骨架 upBookInfo 据此阻断导入落库。
      */
-    override fun openDocument(book: Book): Boolean = synchronized(this) {
+    override fun openDocument(book: Book): Result<Unit> = synchronized(this) {
         closeDocument()
         runCatching {
             val doc = Loader.loadPDF(resolvePdfFile(book))
             val pdfRenderer = runCatching { PDFRenderer(doc) }.getOrElse { e ->
                 // 渲染器建不起来时文档不能留 (document 未发布, 关的是本地句柄)
-                runCatching { doc.close() }
+                ignoreError { doc.close() }
                 throw e
             }
             document = doc
             renderer = pdfRenderer
         }.onFailure {
-            AppLog.put("读取PDF文件失败\n${it.message}", it)
-        }.isSuccess
+            if (it is CancellationException) throw it
+        }
     }
 
     override fun closeDocument() {
-        runCatching { document?.close() }
+        ignoreError { document?.close() }
         document = null
         renderer = null
     }
@@ -114,7 +116,13 @@ object DesktopPdfRenderPort : PdfRenderPort {
         val chapter = placeholderImageChapter(index.toString(), book.bookUrl)
         // key 用最近一次成功渲染实际采用的宽, 编码期间屏宽切换不会串 key
         val cacheKey = "pdf_${index}_${checkNotNull(lastRenderWidth)}.jpg"
-        runCatching { storage.saveImage(book, chapter, cacheKey, bytes) }
+        try {
+            storage.saveImage(book, chapter, cacheKey, bytes)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.put("PDF 缓存写入失败", e)
+        }
     }
 
     override fun coverFilePath(book: Book): String? =

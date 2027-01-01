@@ -77,19 +77,24 @@ object FileBook : BaseFileBook {
 
     // 注: Kotlin/Native 要求 override 与父声明的 @Throws 过滤器一致,
     // BaseFileBook.getChapterList 无 @Throws, 故此处不能单独标注 (仍会抛 TocEmptyException)。
-    override fun getChapterList(book: Book): ArrayList<BookChapter> {
+    override fun getChapterList(book: Book): ArrayList<BookChapter> = getChapterList(book, null)
+
+    override fun getChapterList(book: Book, charset: String?): ArrayList<BookChapter> {
         // 音视频书的一集就是它自己的文件: 没有可解析的文本/压缩包结构, 不得交文件解析器
         // (目录书按目录引用列举章节, 不落单文件特例)
         val chapters = if (book.isLocal && (book.isVideo || book.isAudio) && !book.isMediaDir()) {
             arrayListOf(BookChapter(url = book.bookUrl, title = book.name, bookUrl = book.bookUrl))
         } else {
-            book.getHandler().getChapterList(book)
+            book.getHandler().getChapterList(book, charset)
         }
         if (chapters.isEmpty()) {
             throw TocEmptyException(appString(AppStringKey.chapter_list_empty))
         }
         // 去重按 url 判身份 (BookChapter 已改结构相等, LinkedHashSet 会漏折叠同 url 的重复章节)
         val list = ArrayList(chapters.distinctBy { it.url })
+        if (book.readConfig?.reverseToc == true) {
+            list.reverse()
+        }
         val replaceRules = ContentProcessorProviders.get().getTitleReplaceRules(book)
         val useReplaceRule = book.getUseReplaceRule()
         list.forEachIndexed { index, bookChapter ->
@@ -111,6 +116,8 @@ object FileBook : BaseFileBook {
         if (book.isLocal && (book.isVideo || book.isAudio) && !book.isMediaDir()) return chapter.url
         return try {
             book.getHandler().getContent(book, chapter)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             "$CONTENT_ERROR_PREFIX\n${e.message}".also { AppLog.put(it, e) }
         }
@@ -133,6 +140,18 @@ object FileBook : BaseFileBook {
 
     fun importLocalFile(uriStr: String, parent: Job? = null): Book =
         accessor.importLocalFile(uriStr, parent)
+
+    /** 以未入架临时书打开本地文件 (已在架则直接返回在架原书, 否则不写库)。 */
+    suspend fun openTemporaryLocalFile(uriStr: String, parent: Job? = null): Book =
+        accessor.openTemporaryLocalFile(uriStr, parent)
+
+    /** 确认入架前按需持久化临时源 (可持久源零拷贝原样返回)。 */
+    suspend fun persistTransientBookIfNeeded(book: Book, parent: Job? = null): Book =
+        accessor.persistTransientBookIfNeeded(book, parent)
+
+    /** 释放临时书关联的暂存副本或进程内临时读许可。 */
+    fun releaseTransientBook(book: Book) =
+        accessor.releaseTransientBook(book)
 
     /** 导入本地媒体/漫画目录 (目录引用即 bookUrl, 不复制媒体文件)。 */
     suspend fun importLocalMediaDir(

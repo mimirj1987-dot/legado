@@ -51,6 +51,7 @@ import io.legado.app.ui.reader.ReaderTextActions
 import io.legado.app.ui.reader.ReaderTextSelectionRequest
 import io.legado.app.ui.root.AppNavigator
 import io.legado.app.ui.root.AppRoute
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.openUrl
 import io.legado.app.utils.toastOnUi
 import kotlinx.coroutines.Dispatchers.IO
@@ -188,7 +189,7 @@ class AndroidReaderPlatformProvider(
     override fun onEnter(screenModel: ReaderScreenModel) {
         // 幂等: 重复进入时先注销旧注册 (上一轮异常路径可能未走 onExit),
         // 否则旧 receiver 永不注销, ACTION_TIME_TICK/ACTION_BATTERY_CHANGED 按泄漏份数重复触发
-        batteryReceiver?.let { runCatching { activity.unregisterReceiver(it) } }
+        batteryReceiver?.let { ignoreError { activity.unregisterReceiver(it) } }
         batteryReceiver = null
         lifecycleObserver?.let { activity.lifecycle.removeObserver(it) }
         lifecycleObserver = null
@@ -275,8 +276,8 @@ class AndroidReaderPlatformProvider(
         }
         readerAutoPageActive = false
         activity.exitReaderWindow()
-        // 与 onEnter 的幂等注销一致包 runCatching: receiver 已被别的路径注销时 unregister 会抛异常
-        batteryReceiver?.let { runCatching { activity.unregisterReceiver(it) } }
+        // 与 onEnter 的幂等注销一致包 ignoreError: receiver 已被别的路径注销时 unregister 会抛异常
+        batteryReceiver?.let { ignoreError { activity.unregisterReceiver(it) } }
         batteryReceiver = null
         lifecycleObserver?.let { activity.lifecycle.removeObserver(it) }
         lifecycleObserver = null
@@ -332,11 +333,11 @@ private class AndroidReadAloudControls(
     override fun stop() = ReadAloud.stop(activity)
 
     override fun prevChapter() {
-        screenModel.viewModel.moveToPrevChapter()
+        screenModel.viewModel.moveToPrevChapter(toLast = false, resetOffset = true)
     }
 
     override fun nextChapter() {
-        screenModel.viewModel.moveToNextChapter()
+        screenModel.viewModel.moveToNextChapter(resetOffset = true)
     }
 
     override fun prevParagraph() = ReadAloud.prevParagraph(activity)
@@ -434,13 +435,13 @@ private class AndroidReaderMenuState(
 
     /**
      * 起/重起页面变化订阅 → aloudPageChanged (对照原版 ReadBook.CallBack.pageChanged;
-     * 经 ReadBookEvents.seekBarChange 桥接: onPageChanged/onChapterChanged 均触发)。
+     * 经 ReadBookEvents.pageChanged 桥接: onPageChanged/onChapterChanged/onBookContentChanged 触发)。
      * 幂等: 先取消旧 job; 仍挂 lifecycleScope 作 Activity 销毁兜底。
      */
     fun startPageChangedWatch() {
         pageChangedJob?.cancel()
         pageChangedJob = activity.lifecycleScope.launch {
-            ReadBookEvents.seekBarChange.collect { aloudPageChanged = true }
+            ReadBookEvents.pageChanged.collect { aloudPageChanged = true }
         }
     }
 
@@ -605,21 +606,6 @@ private class AndroidReaderMenuState(
     override fun upMenuView() {
         super.upMenuView()
         titleBarAdditionVisible = AppConfig.showReadTitleBarAddition
-    }
-
-    // 进度条刷新 (对照原版 seekBarChange → readMenu.upSeekBar)
-    override fun upSeekBar() {
-        seekMax = if (AppConfig.progressBarBehavior == "page") {
-            (screenModel.viewModel.curTextChapter.value?.pageSize?.minus(1) ?: -1)
-                .coerceAtLeast(0)
-        } else {
-            (screenModel.viewModel.simulatedChapterSize - 1).coerceAtLeast(0)
-        }
-        seekValue = if (AppConfig.progressBarBehavior == "page") {
-            screenModel.viewModel.durPageIndex.value
-        } else {
-            screenModel.viewModel.durChapterIndex.value
-        }
     }
 
     // 翻页动画选择器已删除: 原版该选择器回调忽略索引 (selector { _, _ -> success() }),

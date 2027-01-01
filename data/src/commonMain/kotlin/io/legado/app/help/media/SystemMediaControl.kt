@@ -4,6 +4,7 @@ import io.legado.app.constant.AppLog
 import io.legado.app.constant.PreferKey
 import io.legado.app.constant.Status
 import io.legado.app.help.config.PreferenceProviders
+import io.legado.app.help.coroutine.mainDispatcher
 import io.legado.app.help.media.SystemMediaControl.owner
 import io.legado.app.help.media.SystemMediaControl.syncAudio
 import io.legado.app.help.media.SystemMediaControl.syncReadAloud
@@ -13,6 +14,9 @@ import io.legado.app.model.AudioPlayCommanders
 import io.legado.app.model.AudioPlayShared
 import io.legado.app.model.audio.LyricSink
 import kotlin.concurrent.Volatile
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /** 系统播控卡片要展示的一帧快照。 */
 data class NowPlayingInfo(
@@ -22,6 +26,7 @@ data class NowPlayingInfo(
     val coverUrl: String?,
     val isPlaying: Boolean,
     val isPaused: Boolean,
+    val isLoading: Boolean,
     val positionMs: Long,
     val durationMs: Long,
     val playbackRate: Float,
@@ -76,6 +81,12 @@ interface ReadAloudRemoteHost {
  */
 object SystemMediaControl {
 
+    private val controlScope = CoroutineScope(SupervisorJob() + mainDispatcher)
+
+    private fun runOnMain(block: () -> Unit) {
+        controlScope.launch { block() }
+    }
+
     /** 当前占着播控卡片的一方。 */
     private enum class Owner { None, Audio, ReadAloud }
 
@@ -104,11 +115,11 @@ object SystemMediaControl {
     @Volatile
     private var publishedLyric: String? = null
 
-    internal fun setPublishedLyric(line: String?) {
-        if (publishedLyric == line) return
+    internal fun setPublishedLyric(line: String?) = runOnMain {
+        if (publishedLyric == line) return@runOnMain
         publishedLyric = line
         // 只在有声书占着卡片时刷, 否则会把朗读的卡片抢过来
-        if (owner == Owner.Audio) syncAudio(playbackRate = lastAudioRate)
+        if (owner == Owner.Audio) syncAudioInternal(playbackRate = lastAudioRate)
     }
 
     /** 宿主启动早期注册平台卡片实现。 */
@@ -136,12 +147,12 @@ object SystemMediaControl {
     )
 
     /** 焦点事件源就绪时重置"待恢复"标记 (对照 app 端 `AudioFocusController.request()`)。 */
-    fun onAudioFocusRequested() {
+    fun onAudioFocusRequested() = runOnMain {
         audioFocusHandler.onRequest()
     }
 
     /** 派发一次音频焦点变更 (平台事件源翻译成 [AudioFocusChange] 后调用)。 */
-    fun onAudioFocusChange(change: AudioFocusChange) {
+    fun onAudioFocusChange(change: AudioFocusChange) = runOnMain {
         audioFocusHandler.onFocusChange(change)
     }
 
@@ -150,9 +161,9 @@ object SystemMediaControl {
      *
      * 与 Android 同语义: 直接暂停并归还焦点, 不记"待恢复"标记 (不会自动续播)。
      */
-    fun onAudioBecomingNoisy() {
+    fun onAudioBecomingNoisy() = runOnMain {
         AppLog.put("音频输出设备断开,暂停")
-        if (!isPlaying) return
+        if (!isPlaying) return@runOnMain
         sink?.setAudioFocus(active = false, exclusive = !ignoreAudioFocus)
         pauseSounding()
     }
@@ -188,7 +199,16 @@ object SystemMediaControl {
      * @param positionMs 拖动进度时传目标位置 (引擎 seek 异步, 当前位置还没跟上)
      * @param coverUrl   `onLoadCover` 拿到的封面 (书源 musicCover 规则结果), 缺省回退 durCoverUrl
      */
-    fun syncAudio(positionMs: Long? = null, playbackRate: Float = 1f, coverUrl: String? = null) {
+    fun syncAudio(positionMs: Long? = null, playbackRate: Float = 1f, coverUrl: String? = null) =
+        runOnMain {
+            syncAudioInternal(positionMs, playbackRate, coverUrl)
+        }
+
+    private fun syncAudioInternal(
+        positionMs: Long? = null,
+        playbackRate: Float = 1f,
+        coverUrl: String? = null,
+    ) {
         lastAudioRate = playbackRate
         owner = Owner.Audio
         val status = AudioPlayShared.status
@@ -205,7 +225,8 @@ object SystemMediaControl {
                 author = book?.author ?: "",
                 coverUrl = coverUrl ?: AudioPlayShared.durCoverUrl ?: book?.getDisplayCover(),
                 isPlaying = isPlaying,
-                isPaused = status == Status.PAUSE || status == Status.LOADING,
+                isPaused = status == Status.PAUSE,
+                isLoading = status == Status.LOADING,
                 positionMs = positionMs ?: AudioPlayShared.durChapterPos.toLong(),
                 durationMs = AudioPlayShared.durAudioSize.toLong(),
                 playbackRate = playbackRate,
@@ -216,7 +237,7 @@ object SystemMediaControl {
         // LOADING (拉流) 与 STOP (stopPlay / 切章) 保持当前焦点不动
         when (status) {
             Status.PLAY -> {
-                onAudioFocusRequested()
+                audioFocusHandler.onRequest()
                 sink?.setAudioFocus(true, exclusive = !ignoreAudioFocus)
             }
 
@@ -226,7 +247,11 @@ object SystemMediaControl {
     }
 
     /** 同步朗读卡片 (有声书正在出声时不抢卡片, 对照原版的音频优先)。 */
-    fun syncReadAloud(isPlaying: Boolean) {
+    fun syncReadAloud(isPlaying: Boolean) = runOnMain {
+        syncReadAloudInternal(isPlaying)
+    }
+
+    private fun syncReadAloudInternal(isPlaying: Boolean) {
         if (owner == Owner.Audio && audioSounding) return
         owner = Owner.ReadAloud
         val readBook = ActiveReadBookRegistry.current
@@ -240,13 +265,14 @@ object SystemMediaControl {
                 coverUrl = book?.getDisplayCover(),
                 isPlaying = isPlaying,
                 isPaused = !isPlaying,
+                isLoading = false,
                 positionMs = 0L,
                 durationMs = 0L,
                 playbackRate = 1f,
                 isAudioBook = false,
             )
         )
-        if (isPlaying) onAudioFocusRequested()
+        if (isPlaying) audioFocusHandler.onRequest()
         sink?.setAudioFocus(isPlaying, exclusive = !ignoreAudioFocus)
     }
 
@@ -255,23 +281,31 @@ object SystemMediaControl {
      *
      * 朗读还在播就把卡片交还给它: 只有一张卡片, 否则会留着有声书的标题。
      */
-    fun releaseAudio() {
+    fun releaseAudio() = runOnMain {
+        releaseAudioInternal()
+    }
+
+    private fun releaseAudioInternal() {
         if (owner != Owner.Audio) return
         val host = readAloudHost
         if (host?.isRun == true) {
             owner = Owner.ReadAloud
-            syncReadAloud(isPlaying = !host.isPause)
+            syncReadAloudInternal(isPlaying = !host.isPause)
             return
         }
         detach()
     }
 
     /** 朗读退场; 有声书服务还活着就把卡片交还给它。 */
-    fun releaseReadAloud() {
+    fun releaseReadAloud() = runOnMain {
+        releaseReadAloudInternal()
+    }
+
+    private fun releaseReadAloudInternal() {
         if (owner != Owner.ReadAloud) return
         if (AudioPlayCommanders.getOrNull()?.isServiceRunning == true) {
             owner = Owner.Audio
-            syncAudio(playbackRate = lastAudioRate)
+            syncAudioInternal(playbackRate = lastAudioRate)
             return
         }
         detach()
@@ -290,7 +324,21 @@ object SystemMediaControl {
      *
      * @param positionMs [RemoteMediaCommand.Seek] 的目标位置
      */
-    fun onRemoteCommand(command: RemoteMediaCommand, positionMs: Long = 0L) {
+    fun onRemoteCommand(command: RemoteMediaCommand, positionMs: Long = 0L) = runOnMain {
+        handleRemoteCommand(command, positionMs)
+    }
+
+    private fun handleRemoteCommand(command: RemoteMediaCommand, positionMs: Long) {
+        if (owner == Owner.Audio && AudioPlayShared.status == Status.LOADING) {
+            when (command) {
+                RemoteMediaCommand.Play -> return
+                RemoteMediaCommand.Pause, RemoteMediaCommand.TogglePlayPause -> {
+                    AudioPlayShared.pause()
+                    return
+                }
+                else -> Unit
+            }
+        }
         when (command) {
             RemoteMediaCommand.Play -> if (!isPlaying) togglePlayPause()
             RemoteMediaCommand.Pause -> if (isPlaying) togglePlayPause()
@@ -345,7 +393,7 @@ object SystemMediaControl {
             }
 
             owner == Owner.Audio -> when (AudioPlayShared.status) {
-                Status.PLAY -> AudioPlayShared.pause()
+                Status.PLAY, Status.LOADING -> AudioPlayShared.pause()
                 Status.PAUSE -> AudioPlayShared.resume()
                 // 停止态 (stopPlay / 切章): 对照原版通知 action 的 else 分支重新拉流
                 else -> AudioPlayShared.loadOrUpPlayUrl()

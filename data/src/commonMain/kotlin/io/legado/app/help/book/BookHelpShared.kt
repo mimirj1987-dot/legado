@@ -1,5 +1,6 @@
 package io.legado.app.help.book
 
+import com.fleeksoft.ksoup.Ksoup
 import io.legado.app.constant.AppPattern
 import io.legado.app.constant.EventBus
 import io.legado.app.data.AppDbProviders
@@ -14,20 +15,27 @@ import io.legado.app.help.coroutine.runBlockingInScope
 import io.legado.app.help.deleteOrphanAtomicWriteTempFiles
 import io.legado.app.model.ActiveReadBookRegistry
 import io.legado.app.model.fileBook.FileBook
+import io.legado.app.model.session.BookSessionStore
 import io.legado.app.model.webBook.WebBook
-import io.legado.app.utils.MD5Utils
+import io.legado.app.ui.root.BookContentKey
 import io.legado.app.utils.StringUtils
+import io.legado.app.utils.stripInlineAnnotations
 import io.legado.app.utils.concurrent.newConcurrentMap
 import io.legado.app.utils.concurrent.newConcurrentSet
 import io.legado.app.utils.onEachParallel
 import io.legado.app.utils.postEvent
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.EmptyCoroutineContext
-import kotlin.math.min
+
+/** 在线试读: 未入架且非本地书, 不得读写或清理书架上同址正式缓存。 */
+internal val Book.isOnlineTrial: Boolean
+    get() = isNotShelf && !isLocal
 
 /**
  * BookHelp 跨平台编排逻辑 (shared commonMain)。
@@ -45,6 +53,13 @@ import kotlin.math.min
  * 模式参考 [io.legado.app.model.CacheBookShared] / [io.legado.app.help.service.UpdateBookShared]。
  */
 object BookHelpShared {
+    /** 必须在书址锁内调用。临时阅读不能借用刚刚入架或其他来源的章节。 */
+    suspend fun shelfChapter(book: Book, chapter: BookChapter): BookChapter? {
+        if (book.isNotShelf || chapter.bookUrl != book.bookUrl) return null
+        return AppDbProviders.get().bookChapterDao.getShelfChapters(
+            book.bookUrl, book.origin, chapter.index, chapter.index,
+        ).firstOrNull { it.url == chapter.url }
+    }
 
     /** 章节缓存目录名 (对照 app 端 `BookHelp.cacheFolderName`)。 */
     const val cacheFolderName = "book_cache"
@@ -74,9 +89,9 @@ object BookHelpShared {
     /** 章节缓存 (媒体本体 + 歌词) 的后缀集合: 单章删除与目录迁移/孤儿清理共用同一份。 */
     val chapterCacheSuffixes: Set<String> = (chapterMediaSuffixes + lyricSuffix).toSet()
 
-    /** 章节媒体/歌词缓存适用的书: 线上音视频书 (本地媒体引用源文件, 不缓存)。 */
+    /** 章节媒体/歌词缓存适用的书: 在架线上音视频书 (本地媒体引用源文件, 试读不读写正式媒体缓存)。 */
     fun isChapterMediaBook(book: Book): Boolean =
-        !book.isLocal && (book.isAudio || book.isVideo)
+        !book.isNotShelf && !book.isLocal && (book.isAudio || book.isVideo)
 
     /**
      * 媒体地址后缀命中白名单时返回归一为小写的缓存后缀; 其余 (含 m3u8 清单) 返回 null。
@@ -93,18 +108,33 @@ object BookHelpShared {
     /**
      * 清除指定书籍的章节/图片缓存 (对照原版 `BookInfoViewModel.clearCache`)。
      *
-     * 删缓存目录后, 若其中有书正在阅读则丢弃它的内存章节 —— 只删盘不清内存的话,
+     * 删缓存目录后, 若其中有同书址同来源的书正在阅读则丢弃它的内存章节 —— 只删盘不清内存的话,
      * 阅读页仍拿旧正文渲染 (原版 `if (ReadBook.book?.bookUrl == book.bookUrl)
      * ReadBook.clearTextChapter()`)。调用方负责 toast 与 IO 调度。
      *
      * 清理不取消在途正文装载; 在途装载在清理后完成会重新生成缓存。
+     * 实际删除完成后经 [notifyCacheInvalidated] 发布事件, 供书架管理刷新。
      */
     fun clearBookCache(books: List<Book>) {
         val storage = BookStorageProviders.get()
         books.forEach { storage.clearCache(it) }
+        notifyCacheInvalidated(books)
         val reading = ActiveReadBookRegistry.current ?: return
-        val readingUrl = reading.book.value?.bookUrl ?: return
-        if (books.any { it.bookUrl == readingUrl }) reading.clearTextChapter()
+        val readingBook = reading.book.value ?: return
+        if (books.any { it.bookUrl == readingBook.bookUrl && it.origin == readingBook.origin }) {
+            reading.clearTextChapter()
+        }
+    }
+
+    /**
+     * 缓存计数失效通知 (单一事件通道): 实际删除缓存或缓存目录迁移完成后发布,
+     * 载荷为 [books] 对应的完整 [BookContentKey] 集合, 供书架管理取消旧扫描并重扫。
+     */
+    fun notifyCacheInvalidated(books: List<Book>) {
+        val keys: Set<BookContentKey> = books.mapTo(linkedSetOf()) {
+            BookContentKey(it.bookUrl, it.origin)
+        }
+        postEvent(EventBus.BOOK_CACHE_INVALIDATED, keys)
     }
 
     /**
@@ -118,8 +148,7 @@ object BookHelpShared {
      * 4. 委托 [BookHelpProviders.get].clearCacheExtra 清理平台专属临时文件
      *    (app: `ArchiveUtils.TEMP_PATH` + `filesDir/share*.json`; 其他端 no-op)
      *
-     * 文件夹名派生: `name前9字符 + md5_16(bookUrl)`, 与 [Book.getFolderName] 一致
-     * (此处对 `BookFolder` 内联派生, 因 `BookFolder` 非 `Book`, 无法直接调 `getFolderNameNoCache`)。
+     * 清理和读写使用同一份缓存目录命名规则。
      */
     suspend fun clearInvalidCache() {
         withContext(IoDispatcher) {
@@ -127,9 +156,7 @@ object BookHelpShared {
             val allBookFolderNames = appDb.bookDao.allBookUrlsWithName()
 
             val bookFolderNames = allBookFolderNames.mapTo(HashSet(allBookFolderNames.size)) {
-                it.name.replace(AppPattern.fileNameRegex, "").let { name ->
-                    name.substring(0, min(9, name.length)) + MD5Utils.md5Encode16(it.bookUrl)
-                }
+                bookCacheFolder(it.name, it.bookUrl, it.origin, it.type)
             }
             val bookUrls = allBookFolderNames.mapTo(HashSet(allBookFolderNames.size)) { it.bookUrl }
 
@@ -231,8 +258,8 @@ object BookHelpShared {
      *
      * 算法: `.nr` 标记文件存在 = 禁用去除重复标题, 故返回 `!exists`。
      * 存在性走 [BookStorage.hasCacheFile] 直查文件系统, 与 app 端原版
-     * `!File(path).exists()` 一致 (不能用 getChapterFiles: 它对本地 txt /
-     * 视频 / 音频书直接返回空集, 会把已禁用去重的章节误判为需去重)。
+     * `!File(path).exists()` 一致, 不依赖 getChapterFiles 的目录列举过滤
+     * (它仍短路在线试读与本地音视频书, 会把已禁用去重误判为需去重)。
      */
     fun removeSameTitle(book: Book, chapter: BookChapter): Boolean {
         return !BookStorageProviders.get().hasCacheFile(book, chapter.getFileName("nr"))
@@ -290,65 +317,85 @@ object BookHelpShared {
         removeSameTitleCacheRegistry[book.name + book.origin]
             ?.contains(chapter.getFileName("nr")) == true
 
+    /** 解析和分页在锁外完成。标题和正文只提交给原来的正式章节。 */
+    suspend fun saveContentIfCurrentSource(
+        bookSource: BookSource,
+        book: Book,
+        chapter: BookChapter,
+        content: String,
+        originalTitle: String,
+        needSave: Boolean,
+    ) {
+        if (book.isNotShelf || bookSource.bookSourceUrl != book.origin) return
+        if (!needSave && chapter.title == originalTitle) return
+        BookSessionStore.withCatalogWrite(book.bookUrl) {
+            val current = shelfChapter(book, chapter) ?: return@withCatalogWrite
+            currentCoroutineContext().ensureActive()
+            if (current.title == originalTitle && chapter.title != originalTitle) {
+                AppDbProviders.get().bookChapterDao.upTitle(book.bookUrl, current.url, chapter.title)
+                current.title = chapter.title
+            }
+            if (needSave) {
+                BookHelpProviders.get().saveContent(bookSource, book, current, content)
+            }
+        }
+    }
+
+    /** 正文落盘后的既有保存通知；调用方持书址锁时不得调用。 */
+    fun notifyContentSaved(book: Book, chapter: BookChapter) {
+        val storage = BookStorageProviders.get()
+        if (storage.hasContent(book, chapter)) postEvent(EventBus.SAVE_CONTENT, Pair(book, chapter))
+    }
+
     /** 保存章节正文并通知阅读页 (对照 app 端 `BookHelp.saveContent`)。 */
     fun saveContent(book: Book, chapter: BookChapter, content: String) {
         BookStorageProviders.get().saveText(book, chapter, content)
-        postEvent(EventBus.SAVE_CONTENT, Pair(book, chapter))
+        notifyContentSaved(book, chapter)
     }
 
     /**
      * 读取章节正文 (对照 app 端 `BookHelp.getContent`)。
      *
-     * 优先读取非空缓存；无有效缓存且为本地书时解析原文件，epub 结果顺带写回缓存。
+     * 委托已注册存储的 [BookStorage.getContent] 统一读取。
      */
-    fun getContent(book: Book, chapter: BookChapter): String? {
-        val storage = BookStorageProviders.get()
-        val cached = storage.readCacheFile(book, chapter.getFileName())
-        if (!cached.isNullOrEmpty()) {
-            return cached
-        }
-        if (book.isLocal) {
-            val string = FileBook.getContent(book, chapter)
-            // 错误文本是 getContent 的兜底返回而非正文, 缓存会把失败固化 (须清缓存才能恢复)
-            if (string != null && book.isEpub && !string.startsWith(FileBook.CONTENT_ERROR_PREFIX)) {
-                storage.saveText(book, chapter, string)
-            }
-            return string
-        }
-        return null
-    }
+    fun getContent(book: Book, chapter: BookChapter): String? =
+        BookStorageProviders.get().getContent(book, chapter)
 
-    /**
-     * 读取章节正文的共享数据层 suspend 入口 (普通/刷新共用): IO 由本层切换, 页面/业务层
-     * 不自行读文件。既有同步 [getContent] 与非 RSS 调用方读策略不变。
-     *
-     * - 普通 ([refresh] = false): 先走既有 [getContent] 缓存读取链, 命中直接返回;
-     * - 未命中/刷新: 走既有 [WebBook.getContentAwait] 规则解析与落盘链 (needSave = true);
-     *   分页正文解析需要下一章地址, 由调用方经 [nextUrlProvider] 提供 (当次目录快照取
-     *   当前章 index+1 的原始地址, 末章返回 null 为真业务边界); 本地目录缺失时提供函数
-     *   自行按既有目录链回源, 只在缓存未命中/强刷时才会被调用, 缓存命中不触网。
-     *
-     * 刷新 ([refresh] = true): 调用方传入的 [book] 应为本请求隔离副本; 本入口用既有单章删除
-     * 能力清当前篇正文缓存后重新获取 (目录响应复用的清理由调用方在副本上先行处理)。
-     * 获取失败照常抛出 (调用方既有错误通道)。
-     */
+    /** Web 和 RSS 共用。试读直接解析，正式章刷新只在书址锁内清理已确认的缓存。 */
     suspend fun getContentAwait(
-        bookSource: BookSource,
+        bookSource: BookSource?,
         book: Book,
         chapter: BookChapter,
         refresh: Boolean = false,
         nextUrlProvider: suspend () -> String? = { null },
     ): String {
         return withContext(IoDispatcher) {
-            if (refresh) {
-                // 刷新: 先清当前篇正文缓存 (既有单章删除能力), 重新获取解析
-                BookStorageProviders.get().delContent(book, chapter)
+            if (book.isLocal) return@withContext getContent(book, chapter) ?: error("无法读取本地章节")
+            val cached = if (book.isNotShelf) {
+                null
             } else {
-                val cached = getContent(book, chapter)
-                if (cached != null) return@withContext cached
+                BookSessionStore.withCatalogWrite(book.bookUrl) {
+                    val current = checkNotNull(shelfChapter(book, chapter)) { "书籍来源或章节已变更" }
+                    if (refresh) {
+                        if (current.resourceUrl != null) {
+                            AppDbProviders.get().bookChapterDao.upResourceUrl(
+                                book.bookUrl, current.url, null, book.origin,
+                            )
+                        }
+                        BookStorageProviders.get().delContent(book, current)
+                        null
+                    } else {
+                        getContent(book, current)
+                    }
+                }
+            }
+            if (cached != null) return@withContext cached
+            if (refresh) {
+                chapter.resourceUrl = null
+                book.tocHtml = null
             }
             WebBook.getContentAwait(
-                bookSource = bookSource,
+                bookSource = checkNotNull(bookSource) { "书源不存在" },
                 book = book,
                 bookChapter = chapter,
                 nextChapterUrl = nextUrlProvider(),
@@ -357,17 +404,35 @@ object BookHelpShared {
     }
 
     /**
-     * 在线 txt 章节字数统计并写库 (对照 app 端 `BookHelp.saveText` 后半段)。
+     * 在线 TXT 章节字数统计并写库 (对照 app 端 `BookHelp.saveText` 后半段)。
      *
      * 用 [runBlockingInScope]: Room KMP 禁止非 suspend 查询, 而调用方 saveText
      * 不能改 suspend (BookStorage 同步接口); 全部调用方均在 IO 协程内。
      */
     fun upWordCount(book: Book, chapter: BookChapter, content: String) {
         if (!book.isOnLineTxt || !AppConfigProviders.get().tocCountWords) return
-        val wordCount = StringUtils.wordCountFormat(content.length)
+        val wordCount = StringUtils.wordCountFormat(content.stripInlineAnnotations().length)
         chapter.wordCount = wordCount
         runBlockingInScope(EmptyCoroutineContext) {
-            AppDbProviders.get().bookChapterDao.upWordCount(chapter.bookUrl, chapter.url, wordCount)
+            AppDbProviders.get().bookChapterDao.upWordCount(
+                chapter.bookUrl, chapter.url, wordCount, book.origin,
+            )
+        }
+    }
+
+    /** 阅读时按需统计本地 EPUB 章节的可见文本字数并更新目录。 */
+    suspend fun upEpubWordCount(book: Book, chapter: BookChapter, content: String) {
+        if (!book.isEpub || chapter.isVolume || !AppConfigProviders.get().tocCountWords) return
+        if (content.startsWith(FileBook.CONTENT_ERROR_PREFIX) || !chapter.wordCount.isNullOrEmpty()) return
+        val wordCount = StringUtils.wordCountFormat(
+            Ksoup.parse(content.stripInlineAnnotations()).text().length
+        )
+        chapter.wordCount = wordCount
+        BookSessionStore.withCatalogWrite(book.bookUrl) {
+            AppDbProviders.get().bookChapterDao.upWordCount(
+                chapter.bookUrl, chapter.url, wordCount, book.origin,
+            )
+            BookSessionStore.publishChapterWordCount(book, chapter, wordCount)
         }
     }
 
@@ -377,27 +442,27 @@ object BookHelpShared {
             (bookChapter.isVolume && bookChapter.url.startsWith(bookChapter.title))
 
     /**
-     * getChapterFiles 前置分支: 本地 txt / 视频 / 音频书无章节缓存文件。
+     * getChapterFiles 前置分支: 在线试读以及本地音视频书无章节缓存文件。
      *
-     * 只对本地书短路: 在线音视频书的章节媒体/歌词缓存就在缓存目录顶层 (目录刷新时需要
+     * 本地 txt 不短路, 需列出 `.nr` 等缓存文件供 upRemoveSameTitle 收集去重标记;
+     * 正式在架线上音视频书不短路: 章节媒体/歌词缓存就在缓存目录顶层 (目录刷新时需要
      * 列出它们做迁移与孤儿清理)。
      */
     fun shouldSkipChapterFiles(book: Book): Boolean =
-        book.isLocal && (book.isLocalTxt || book.isVideo || book.isAudio)
+        book.isOnlineTrial || (book.isLocal && book.isMediaBook)
 
     /**
      * 章节媒体本体已缓存 (白名单后缀 + 同章节 base name); 歌词单独不算已缓存。
      *
-     * 只对线上音视频书生效, 其他书恒为 false (正文缓存判定不受影响)。
+     * 只对在架线上音视频书生效, 其他书恒为 false (正文缓存判定不受影响)。
+     * 委托已注册存储的 [BookStorage.hasChapterMediaCache] 统一探测。
      */
-    fun hasChapterMediaCache(book: Book, chapter: BookChapter): Boolean {
-        if (!isChapterMediaBook(book)) return false
-        val storage = BookStorageProviders.get()
-        return chapterMediaSuffixes.any { storage.hasCacheFile(book, chapter.getFileName(it)) }
-    }
+    fun hasChapterMediaCache(book: Book, chapter: BookChapter): Boolean =
+        BookStorageProviders.get().hasChapterMediaCache(book, chapter)
 
-    /** 删除单章缓存: 正文 + (线上音视频书) 媒体本体与歌词; 源文件/封面不在此列。 */
+    /** 删除单章缓存: 正文 + (在架线上音视频书) 媒体本体与歌词; 在线试读不删正式缓存, 源文件/封面不在此列。 */
     fun delChapterCache(book: Book, chapter: BookChapter) {
+        if (book.isOnlineTrial) return
         val storage = BookStorageProviders.get()
         storage.deleteCacheFile(book, chapter.getFileName())
         if (!isChapterMediaBook(book)) return

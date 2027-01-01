@@ -3,20 +3,23 @@ package io.legado.app.model.fileBook
 import io.legado.app.constant.AppLog
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
+import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.writeBytesAtomically
 import io.legado.app.utils.File
 import io.legado.app.utils.InputStream
 import io.legado.app.utils.toInputStream
+import io.legado.app.utils.ignoreError
 import kotlin.concurrent.Volatile
 import kotlin.math.ceil
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
 
 /**
  * PDF 本地书编排骨架 (commonMain, 四端共用, 对照 app 端 `PdfFile`)。
  *
  * 骨架只做编排: 每 [PAGE_SIZE] 页一章 (`分段_N`, url `pdf_N`)、正文按
- * `<img src="页码">` 拼装、首页渲染 JPEG 写封面、打开失败按"书籍导入异常"处理、
+ * `<img src="页码">` 拼装、首页渲染 JPEG 写封面、打开失败在 upBookInfo 抛出阻断导入落库、
  * 按 bookUrl 换书关闭重建单例。渲染后端 (app PdfRenderer / 桌面 PDFBox /
  * iOS、鸿蒙端各自实现) 经 [PdfRenderProviders] 注入 [PdfRenderPort]。
  *
@@ -85,33 +88,37 @@ class PdfBookFile(internal var book: Book) {
     @Volatile
     private var open = false
 
-    init {
-        upBookCover(true)
-    }
-
-    /** 懒打开 (打开失败标记 [invalid], 由换书重建重试)。 */
-    private fun ensureOpen(): Boolean {
-        if (open) return true
-        return port.openDocument(book).also {
-            open = it
-            if (!it) invalid = true
+    /** 懒打开; 打开失败抛出原始异常并标记 [invalid], 由换书重建重试。 */
+    private fun ensureOpen() {
+        if (open) return
+        try {
+            port.openDocument(book).getOrThrow()
+            open = true
+        } catch (t: Throwable) {
+            open = false
+            invalid = true
+            throw t
         }
     }
 
-    private fun pageCount(): Int = if (ensureOpen()) port.pageCount() else 0
+    private fun pageCount(): Int {
+        ensureOpen()
+        return port.pageCount()
+    }
 
     /** 关闭pdf文件 */
     fun closePdf() {
-        runCatching { port.closeDocument() }
+        ignoreError { port.closeDocument() }
         open = false
     }
 
     internal fun getContent(chapter: BookChapter): String? {
-        if (!ensureOpen()) return null
+        ensureOpen()
         val count = port.pageCount()
+        val segment = chapter.url.removePrefix("pdf_").toInt()
         return buildString {
-            val start = chapter.index * PdfFileShared.PAGE_SIZE
-            val end = ((chapter.index + 1) * PdfFileShared.PAGE_SIZE).coerceAtMost(count)
+            val start = segment * PdfFileShared.PAGE_SIZE
+            val end = ((segment + 1) * PdfFileShared.PAGE_SIZE).coerceAtMost(count)
             (start until end).forEach {
                 append("<img src=").append('"').append(it).append('"').append(" >")
                     .append('\n')
@@ -131,6 +138,7 @@ class PdfBookFile(internal var book: Book) {
         val chapterList = ArrayList<BookChapter>()
         val pageCount = pageCount()
         if (pageCount > 0) {
+            upBookCover(true)
             val chapterCount = ceil(pageCount.toDouble() / PdfFileShared.PAGE_SIZE).toInt()
             (0 until chapterCount).forEach {
                 val chapter = BookChapter()
@@ -147,7 +155,7 @@ class PdfBookFile(internal var book: Book) {
     /** 首页封面整份落盘；fastCheck 时复用已存在的封面文件。 */
     private fun upBookCover(fastCheck: Boolean = false) {
         try {
-            if (!ensureOpen()) return
+            ensureOpen()
             if (book.coverUrl.isNullOrEmpty()) {
                 book.coverUrl = FileBook.getCoverPath(book.bookUrl)
             }
@@ -160,20 +168,24 @@ class PdfBookFile(internal var book: Book) {
                 AppLog.put("加载书籍封面失败\n封面写入失败: $coverPath")
             }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             AppLog.put("加载书籍封面失败\n${e.message}", e)
         }
     }
 
     fun upBookInfo() {
-        if (!ensureOpen()) {
+        try {
+            ensureOpen()
+            val count = port.pageCount()
+            if (count <= 0) throw NoStackTraceException("PDF 无有效页面")
+        } catch (t: Throwable) {
             closePdf()
             invalid = true
-            book.intro = "书籍导入异常"
-        } else {
-            upBookCover()
-            if (book.name.isEmpty()) {
-                book.name = book.originName.replace(".pdf", "")
-            }
+            throw t
+        }
+        upBookCover()
+        if (book.name.isEmpty()) {
+            book.name = book.originName.replace(".pdf", "")
         }
     }
 }

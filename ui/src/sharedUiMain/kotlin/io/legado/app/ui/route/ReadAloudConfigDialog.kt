@@ -12,6 +12,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.unit.dp
 import io.legado.app.constant.PreferKey
 import io.legado.app.data.AppDbProviders
+import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.HttpTTS
 import io.legado.app.help.DefaultDataShared
 import io.legado.app.help.config.AppConfigProviders
@@ -19,8 +20,13 @@ import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.storage.BackupFileOps
 import io.legado.app.help.tts.OneShotTts
+import io.legado.app.model.ActiveReadBookRegistry
+import io.legado.app.service.defaultTtsEngineConfig
+import io.legado.app.help.tts.SystemTtsVoice
+import io.legado.app.help.tts.TtsEngineProvider
 import io.legado.app.ui.book.read.config.ReadAloudConfigScreen
 import io.legado.app.ui.book.read.config.SpeakEngineDialog
+import io.legado.app.ui.book.read.config.SystemVoiceDialog
 import io.legado.app.ui.compose.component.AppDialogScaffold
 import io.legado.app.ui.compose.component.AppDialogSizes
 import io.legado.app.ui.root.FileFilter
@@ -45,6 +51,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.aloud_config
 import legado.ui.generated.resources.system_tts
+import legado.ui.generated.resources.system_voice_default
 import org.jetbrains.compose.resources.stringResource
 
 /**
@@ -57,12 +64,14 @@ import org.jetbrains.compose.resources.stringResource
  * 暂无对应 ScreenModel, 电话暂停开关/朗读引擎摘要等状态用 remember { mutableStateOf } 暂存,
  * 待宿主下沉后替换为 ScreenModel 统一管理。
  *
- * onTtsEngine 弹出共享 [SpeakEngineDialog] (引擎列表来自 httpTTSDao.flowAll),
- * onSysTtsConfig 调用 [PlatformCapabilityProviders.get].openTtsSettings 跳转系统 TTS 设置。
+ * onTtsEngine 弹出共享 [SpeakEngineDialog] (引擎列表来自 httpTTSDao.flowAll), 选中后等待保存成功，
+ * 再同步当前活动书籍覆盖、写全局并通知平台重新选路; onSysTtsConfig 调用
+ * [PlatformCapabilityProviders.get].openTtsSettings 跳转系统 TTS 设置。
  */
 @Composable
 fun ReadAloudConfigDialogHost(
     onDismiss: () -> Unit,
+    onSaveReadConfig: suspend (Book, (Book.ReadConfig) -> Unit) -> Book?,
 ) {
     AppDialogScaffold(
         onDismissRequest = onDismiss,
@@ -72,6 +81,7 @@ fun ReadAloudConfigDialogHost(
     ) {
         ReadAloudConfigContent(
             onSysTtsConfig = { PlatformCapabilityProviders.get().openTtsSettings() },
+            onSaveReadConfig = onSaveReadConfig,
         )
     }
 }
@@ -80,6 +90,7 @@ fun ReadAloudConfigDialogHost(
 @Composable
 private fun ReadAloudConfigContent(
     onSysTtsConfig: () -> Unit,
+    onSaveReadConfig: suspend (Book, (Book.ReadConfig) -> Unit) -> Book?,
 ) {
     // 对照 app 端 pausePhoneCallsEnabled = AppConfig.ignoreAudioFocus
     val pref = PreferenceProviders.get()
@@ -99,12 +110,33 @@ private fun ReadAloudConfigContent(
             .collect { engines = it }
     }
 
-    // 当前选中的 TTS 引擎 id 字符串 (null=系统默认)
+    // 当前选中的 TTS 引擎 id 字符串 (null=系统默认); 书籍覆盖优先，其次全局配置
     var selectedEngineUrl by remember {
-        mutableStateOf(appConfig.ttsEngine.ifBlank { null })
+        mutableStateOf(defaultTtsEngineConfig())
     }
     var showSpeakEngineDialog by remember { mutableStateOf(false) }
     var showTtsUrlInput by remember { mutableStateOf(false) }
+
+    // 系统语音选择：只在平台引擎支持枚举时出现（当前 iOS），实时枚举设备上已安装的语音
+    val ttsEngine = remember { TtsEngineProvider.get() }
+    val supportsSystemVoice = ttsEngine?.supportsVoiceSelection == true
+    var systemVoices by remember(ttsEngine) {
+        mutableStateOf<List<SystemTtsVoice>>(
+            if (supportsSystemVoice) ttsEngine.availableVoices() else emptyList()
+        )
+    }
+    var selectedVoiceId by remember {
+        mutableStateOf(pref.getString(PreferKey.ttsVoice, "").ifBlank { null })
+    }
+    var showSystemVoiceDialog by remember { mutableStateOf(false) }
+    val systemVoiceDefault = stringResource(Res.string.system_voice_default)
+    val systemVoiceSummary = remember(selectedVoiceId, systemVoices, systemVoiceDefault) {
+        selectedVoiceId?.let { id ->
+            systemVoices.firstOrNull { it.id == id }
+                ?.let { "${it.name} · ${it.language}" }
+                ?: id
+        } ?: systemVoiceDefault
+    }
 
     // 朗读试听器 (行/编辑器测试共用; 关闭对话框时停声)
     // 一次性朗读器 (行/编辑器试听共用, 强制指定引擎不走配置; 关闭对话框时停声)
@@ -144,6 +176,16 @@ private fun ReadAloudConfigContent(
         speakEngineSummary = speakEngineSummary,
         onTtsEngine = { showSpeakEngineDialog = true },
         onSysTtsConfig = onSysTtsConfig,
+        systemVoiceSummary = systemVoiceSummary,
+        onSystemVoice = if (supportsSystemVoice) {
+            {
+                // 每次打开都重新枚举，系统设置里新下载的语音包无需重启 App 即可出现
+                systemVoices = TtsEngineProvider.get()?.availableVoices().orEmpty()
+                showSystemVoiceDialog = true
+            }
+        } else {
+            null
+        },
     )
 
     if (showSpeakEngineDialog) {
@@ -151,8 +193,24 @@ private fun ReadAloudConfigContent(
             engines = engines,
             selectedEngineUrl = selectedEngineUrl,
             onSelectEngine = { url ->
-                selectedEngineUrl = url
-                appConfig.setTtsEngine(url)
+                // 在任何悬挂前抓取当前活动书籍；保存只针对这一本
+                val activeBook = ActiveReadBookRegistry.current?.bookValue
+                scope.launch {
+                    if (activeBook != null) {
+                        val saved = onSaveReadConfig(activeBook) { config ->
+                            config.ttsEngine = null
+                        }
+                        if (saved == null) return@launch
+                        // 保存成功后先同步内存覆盖，再写全局并重选路，避免读到旧覆盖
+                        activeBook.config.ttsEngine = saved.config.ttsEngine
+                    }
+                    // 写全局并同步当前选择；无活动书（预览/无书场景）到此结束，不启动朗读
+                    appConfig.setTtsEngine(url)
+                    selectedEngineUrl = url
+                    if (activeBook != null) {
+                        PlatformCapabilityProviders.get().onTtsEngineChanged()
+                    }
+                }
             },
             // 新增/编辑引擎走平台能力 (app 端 HttpTtsEditDialog, engine=null 新增)
             onEditEngines = { engine ->
@@ -186,6 +244,19 @@ private fun ReadAloudConfigContent(
                 pushExportDispatch("httpTts.json", GSON.toJson(engines), "application/json")
             },
             onDismiss = { showSpeakEngineDialog = false },
+        )
+    }
+
+    if (showSystemVoiceDialog) {
+        SystemVoiceDialog(
+            voices = systemVoices,
+            selectedVoiceId = selectedVoiceId,
+            onSelectVoice = { voiceId ->
+                selectedVoiceId = voiceId
+                pref.putString(PreferKey.ttsVoice, voiceId.orEmpty())
+                showSystemVoiceDialog = false
+            },
+            onDismiss = { showSystemVoiceDialog = false },
         )
     }
 

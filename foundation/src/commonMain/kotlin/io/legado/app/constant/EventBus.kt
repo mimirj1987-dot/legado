@@ -30,6 +30,8 @@ object EventBus {
     const val UP_MANGA_CONFIG = "upMangaConfig"
     const val PLAY_MODE_CHANGED = "playModeChanged"
     const val UP_EXPLORE_PINNED = "upExplorePinned"
+    /** 主页分组备份/迁移写回文件后缓存失效, 通知主页重拉 tabs (无 payload) */
+    const val UP_HOME_TABS = "upHomeTabs"
     const val REFRESH_LOGIN_UI = "refreshLoginUi"
     const val REFRESH_EXPLORE = "refreshExplore"
     const val REFRESH_BOOK_INFO = "refreshBookInfo"
@@ -41,4 +43,7 @@ object EventBus {
 
     /** 主题配置增改后通知刷新主题列表 (对照 app 端 ThemeCustomizeDialog.RESULT_CONFIG_CHANGED) */
     const val THEME_CONFIG_CHANGED = "themeConfigChanged"
+
+    /** 书籍缓存计数失效后发布 (实际删除或缓存目录迁移完成), 载荷为失效书的内容键集合。 */
+    const val BOOK_CACHE_INVALIDATED = "bookCacheInvalidated"
 }

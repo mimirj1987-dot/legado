@@ -1,7 +1,7 @@
 package io.legado.app.ui.main.home
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +23,7 @@ import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.CircularProgressIndicator
+import androidx.compose.material.DropdownMenuItem
 import androidx.compose.material.Icon
 import androidx.compose.material.IconButton
 import androidx.compose.material.Text
@@ -43,6 +44,7 @@ import io.legado.app.data.entities.SearchBook
 import io.legado.app.model.webBook.ExploreOptionUiState
 import io.legado.app.ui.compose.component.AppScrollTabRow
 import io.legado.app.ui.compose.component.FastScrollLazyVerticalGrid
+import io.legado.app.ui.compose.component.OverflowMenu
 import io.legado.app.ui.compose.component.PagerGestureRange
 import io.legado.app.ui.compose.component.PullToRefreshDefaults
 import io.legado.app.ui.compose.component.pagerGestureRange
@@ -61,12 +63,12 @@ import io.legado.app.ui.compose.theme.LocalEInk
 import kotlinx.coroutines.launch
 import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.bottom_line
+import legado.ui.generated.resources.group_manage
 import legado.ui.generated.resources.home
+import legado.ui.generated.resources.home_add_section
 import legado.ui.generated.resources.home_manage
 import legado.ui.generated.resources.home_tab_empty
-import legado.ui.generated.resources.home_tab_manage
-import legado.ui.generated.resources.ic_other_setting
-import legado.ui.generated.resources.ic_groups
+import legado.ui.generated.resources.ic_add
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 
@@ -74,13 +76,14 @@ import org.jetbrains.compose.resources.stringResource
  * 下沉所需资源 key 清单 (供 ResourceProvider 各平台 actual 补全)
  *
  * Painter key (drawable):
- *   - ic_other_setting 主页"管理展示项"图标
- *   - ic_groups        主页"管理分组"图标 (ResourceProvider 已支持)
+ *   - ic_add           主页"添加栏目"图标
+ *   - ic_more_vert     主页溢出菜单图标 (OverflowMenu 内部)
  *
  * String key (string):
- *   - home              主页标题 (tab 数<=1 时显示)
- *   - home_manage       管理展示项 contentDescription
- *   - home_tab_manage   管理分组 contentDescription
+ *   - home              空分组时的顶栏标题
+ *   - home_add_section  添加栏目 contentDescription
+ *   - home_manage       溢出菜单"栏目管理"
+ *   - group_manage      溢出菜单"分组管理"
  *   - home_tab_empty    tab 空态文案
  *   - bottom_line       无更多数据文案
  *
@@ -100,9 +103,9 @@ import org.jetbrains.compose.resources.stringResource
  *   - HomeSectionComposables.kt: SectionBlock/InfiniteHeader/InfiniteGridCard + 私有
  *     CoverRow/RankColumn/FourRow/NovelCoverCard/RankItem/VideoCardView/SectionOptions
  *     全部依赖 AndroidView/封面组件/ItemExploreVideoBinding/colorResource/stringResource
- *   - HomeSectionEditDialog.kt / HomeSectionManageDialog.kt / HomeTabManageDialog.kt /
- *     HomeTabEditDialog.kt: 已下沉本包 (纯 Compose + HomeTabHelpShared + FlowBus),
- *     弹窗态由 HomeScreenModel 持有, MainRoute 渲染
+ *   - HomeSectionEditDialog.kt / HomeSectionAddDialog.kt / HomeSectionManageDialog.kt /
+ *     HomeTabManageDialog.kt / HomeTabEditDialog.kt: 已下沉本包 (纯 Compose + HomeTabHelpShared + FlowBus),
+ *     顶栏入口弹窗态由 HomeScreenModel 持有、MainRoute 渲染，添加栏目流程与栏目管理内部继续弹原对话框
  *   - HomeViewModel.kt / HomeTabState: 依赖 appDb + HomeTabHelp + LiveData + activity, L3
  *     (HomeTabState 实现 HomeUiActions 桥接); HomeEvents.kt 已下沉 commonMain
  *   - SectionTitleRow: 已下沉 ui HomeSectionWidgets.kt (仅该文件使用, 含
@@ -158,10 +161,14 @@ interface HomeUiActions {
     fun onPageVisible(tabTitle: String)
     /** 页变化 (由 Pager 派发, 用于持久化当前页) */
     fun onPageChanged(page: Int)
-    /** 打开"管理展示项"对话框 (当前 tab) */
+    /** 打开"添加栏目"流程对话框 (当前 tab) */
+    fun openAddSection()
+    /** 打开"栏目管理"对话框 (当前 tab) */
     fun openManageSection()
-    /** 打开"管理分组"对话框 */
+    /** 打开"分组管理"对话框 */
     fun openManageTab()
+    /** 长按 tab 打开该分组的编辑对话框 (重命名/删除) */
+    fun openEditTab(title: String)
     /** 下拉刷新该 tab */
     fun refreshTab(tabTitle: String)
     /** 触底加载更多 (对照原 onScrolled 距末 4 项) */
@@ -288,7 +295,7 @@ fun HomeScreen(
     }
 }
 
-/** 顶栏: 分组 tab (>1 才显示, 否则标题"主页") + 管理展示项/管理分组入口 (对照 main_home 菜单)。 */
+/** 顶栏: 分组 tab (>1 才显示, 单分组显示实际分组名) + 添加栏目入口 + 栏目管理/分组管理溢出菜单。 */
 @Composable
 private fun HomeTopBar(
     actions: HomeUiActions,
@@ -315,30 +322,44 @@ private fun HomeTopBar(
                         title = tabs[index].title,
                         selected = index == selected,
                         onClick = { onSelectTab(index) },
+                        onLongClick = { actions.openEditTab(tabs[index].title) },
                     )
                 }
             } else {
                 Text(
-                    text = stringResource(Res.string.home),
+                    text = tabs.firstOrNull()?.title ?: stringResource(Res.string.home),
                     color = colors.primaryText,
                     fontSize = 20.sp,
                     maxLines = 1,
                     modifier = Modifier.weight(1f),
                 )
             }
-            IconButton(onClick = { actions.openManageSection() }) {
+            IconButton(onClick = { actions.openAddSection() }) {
                 Icon(
-                    painter = painterResource(Res.drawable.ic_other_setting),
-                    contentDescription = stringResource(Res.string.home_manage),
+                    painter = painterResource(Res.drawable.ic_add),
+                    contentDescription = stringResource(Res.string.home_add_section),
                     tint = colors.primaryText,
                 )
             }
-            IconButton(onClick = { actions.openManageTab() }) {
-                Icon(
-                    painter = painterResource(Res.drawable.ic_groups),
-                    contentDescription = stringResource(Res.string.home_tab_manage),
-                    tint = colors.primaryText,
-                )
+            OverflowMenu { dismiss ->
+                DropdownMenuItem(onClick = {
+                    dismiss()
+                    actions.openManageSection()
+                }) {
+                    Text(
+                        text = stringResource(Res.string.home_manage),
+                        color = colors.primaryText,
+                    )
+                }
+                DropdownMenuItem(onClick = {
+                    dismiss()
+                    actions.openManageTab()
+                }) {
+                    Text(
+                        text = stringResource(Res.string.group_manage),
+                        color = colors.primaryText,
+                    )
+                }
             }
         }
         if (eInk) {
@@ -354,13 +375,13 @@ private fun HomeTopBar(
 }
 
 @Composable
-private fun HomeTabItem(title: String, selected: Boolean, onClick: () -> Unit) {
+private fun HomeTabItem(title: String, selected: Boolean, onClick: () -> Unit, onLongClick: () -> Unit) {
     val colors = AppTheme.colors
     Box(
         Modifier
             // 48dp 对照原版 TabLayout 默认高 (DEFAULT_HEIGHT), 8dp 对照 tabPaddingStart/End
             .heightIn(min = DesignTokens.viewHeightXl)
-            .clickable(onClick = onClick)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .padding(horizontal = DesignTokens.spacingDefault),
         contentAlignment = Alignment.Center,
     ) {

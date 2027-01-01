@@ -2,6 +2,7 @@ package io.legado.app.help.book
 
 import io.legado.app.data.entities.Book
 import io.legado.app.help.file.desktopResolveStoredRef
+import io.legado.app.utils.ignoreError
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -62,7 +63,7 @@ class JvmLocalBookLocator : LocalBookLocator {
         val file = File(path)
         if (!file.isFile) return false
         val stream = runCatching { file.inputStream() }.getOrNull() ?: return false
-        runCatching { stream.close() }
+        ignoreError { stream.close() }
         return true
     }
 
@@ -75,7 +76,8 @@ class JvmLocalBookLocator : LocalBookLocator {
      * 供压缩包选读优先用本地副本; 找不到或非压缩包子书返回 null (调用方回退到远程地址)。
      */
     override fun getReadableArchiveRef(book: Book): String? {
-        val name = runCatching { book.archiveName }.getOrNull() ?: return null
+        if (!book.isArchive) return null
+        val name = book.archiveName
         val dir = effectiveBookSaveDir()?.let { desktopResolveStoredRef(it).absolutePath } ?: return null
         return File(dir, name).takeIf { it.isFile }?.absolutePath
     }

@@ -163,7 +163,6 @@
     <string name="bookshelf_px_0">Theo danh sách gần đây</string>
     <string name="bookshelf_px_1">Theo thời gian cập nhật</string>
     <string name="bookshelf_px_2">Theo tên sách</string>
-    <string name="bookshelf_px_3">Sắp xếp thủ công</string>
     <string name="searchHistory">Lịch sử tìm kiếm</string>
     <string name="clear">Xóa</string>
     <string name="showLine">Hiển thị dải phân cách</string>
@@ -196,6 +195,7 @@
     <string name="paragraph_size">Khoảng cách đoạn</string>
     <string name="to_top">Lên đầu</string>
     <string name="selection_to_top">Chọn lên đầu</string>
+    <string name="selection_unpin">Bỏ chọn lên đầu</string>
     <string name="to_bottom">Xuống cuối</string>
     <string name="selection_to_bottom">Chọn xuống cuối</string>
     <string name="threads_num">Số luồng hiện tại %s</string>
@@ -309,6 +309,7 @@
     <string name="to">Đến</string>
     <string name="use_regex">Sử dụng Regex</string>
     <string name="text_indent">Thụt lề</string>
+    <string name="text_indent_level">Thụt lề %1$d</string>
     <string name="indent_0">Không có</string>
     <string name="indent_1">Thụt lề 1 ký tự</string>
     <string name="indent_2">Thụt lề 2 ký tự</string>
@@ -630,6 +631,9 @@
     <string name="assists_key_config">Cấu hình phím phụ</string>
     <string name="sys_tts_config">Cài đặt TTS hệ thống</string>
     <string name="sys_tts_config_summary">Mở giao diện cài đặt TTS hệ thống</string>
+    <string name="system_voice">Giọng nói hệ thống</string>
+    <string name="system_voice_default">Theo mặc định của hệ thống</string>
+    <string name="system_voice_empty">Không tìm thấy giọng nói đã cài đặt. Hãy tải giọng nói trong cài đặt hệ thống.</string>
     <string name="all_bookmark">Tất cả dấu trang</string>
     <string name="change_source_batch">Đổi nguồn hàng loạt</string>
     <string name="book_type_different">Loại sách khác nhau</string>

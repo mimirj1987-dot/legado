@@ -20,7 +20,6 @@ jobs:
     timeout-minutes: 30
     env:
       UPSTREAM_SNAPSHOT: 6a3dec60edbceba32ffbd7197294ce58bad9cae7
-      OLD_MASTER: 13e5b76b72c9d773215979a296f3f4b2ac14971d
       TARGET_BRANCH: upgrade-ios-3.27
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       REPO: ${{ github.repository }}
@@ -46,16 +45,21 @@ jobs:
           # path already contained the file name; keep that location in sync.
           cp .github/upgrade-ios-port.b64/upgrade-ios-port.b64 /tmp/bootstrap/upgrade-ios-port.b64
 
+          # Build the upgrade commit on top of the fork's current master. The GitHub
+          # App token cannot modify workflow files, so .github (workflows + bootstrap
+          # payload) is kept byte-identical to master and only source files change.
+          git fetch --no-tags --depth=1 origin master
+          git checkout -B "$TARGET_BRANCH" FETCH_HEAD
           git fetch --no-tags --depth=1 https://github.com/huajideshutiao/legado.git "$UPSTREAM_SNAPSHOT"
-          git checkout -B "$TARGET_BRANCH" "$UPSTREAM_SNAPSHOT"
+          # Overlay the exact 3.27.010112 source tree into index + worktree, then put
+          # master's .github back so this commit does not touch any workflow file.
+          git read-tree --reset -u "$UPSTREAM_SNAPSHOT"
+          rm -rf .github
+          git checkout HEAD -- .github
 
           base64 -d /tmp/bootstrap/upgrade-ios-port.b64 > /tmp/ios-port.patch
           git apply --check --index /tmp/ios-port.patch
           git apply --index /tmp/ios-port.patch
-
-          # Keep the macOS Intel DMG packaging workflow that already lived on master.
-          git fetch --no-tags --depth=1 origin master
-          git checkout FETCH_HEAD -- .github/workflows/macos-intel-x64.yml
 
           # Sanity checks: original release commit = 3.27.010112 + preserved iOS features.
           test -f .github/workflows/macos-intel-x64.yml
@@ -74,6 +78,7 @@ jobs:
           git commit -m "feat(upgrade): rebase legado 3.27.010112 on iOS TTS voice selection and orientation lock"
           echo "FINAL_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           git --no-pager show --stat --oneline HEAD
+          git --no-pager diff --name-only HEAD^ HEAD | grep -q '^\.github/' && { echo "unexpected workflow change"; exit 1; } || true
           git push origin "HEAD:refs/heads/$TARGET_BRANCH" --force
 
       - name: Fast-forward master to the upgraded tree
@@ -83,7 +88,7 @@ jobs:
           set -euo pipefail
           # Preserve the fork's existing macOS Intel CI workflow; nothing else from the
           # old master is dropped (it only ever added that one workflow file).
-          git push origin "HEAD:refs/heads/master" --force-with-lease="refs/heads/master:$OLD_MASTER"
+          git push origin "HEAD:refs/heads/master"
 
       - name: Trigger iOS Build (stage=ipa) on the upgraded branch
         id: dispatch

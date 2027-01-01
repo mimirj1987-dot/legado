@@ -17,156 +17,49 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 120
     env:
-      APP_VERSION: 3.26.1218
+      APP_VERSION: 3.27.010112
     steps:
-      - name: Checkout source
+      - name: Checkout fork workflow
         uses: actions/checkout@v5
         with:
-          ref: 28bbfe53bdc80ed6f5657382d218a2e3485ac331
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
 
-      - name: Restore exact supplied legado-beta.zip source snapshot
+      - name: Checkout exact upstream source snapshot
         run: |
           set -euo pipefail
-          # The supplied archive matches 28bbfe53 except for the six files
-          # restored below. Five are the earlier d38afa4d blobs; the Android
-          # compat build file contains a local customization from the archive.
-          base_revision=28bbfe53bdc80ed6f5657382d218a2e3485ac331
-          old_revision=d38afa4de3c46050f4359f04c297ee4e3097c29b
-          for file in \
-            .github/workflows/compat-pack.yml \
-            app/build.gradle.kts \
-            compat/quickjs/jvm/build.gradle.kts \
-            compat/quickjs/settings.gradle.kts \
-            compat/quickjs/toolchains/llvm-mingw.cmake; do
-            git show "$old_revision:$file" > "$file"
-          done
-
-          custom_file=compat/quickjs/android/build.gradle.kts
-          /usr/bin/base64 -D > "$custom_file" <<'ARCHIVE_BASE64'
-                    aW1wb3J0IGNvbS5hbmRyb2lkLmJ1aWxkLmFwaS5hcnRpZmFjdC5TaW5nbGVBcnRpZmFjdAppbXBv
-          cnQgY29tLmFuZHJvaWQuYnVpbGQuYXBpLnZhcmlhbnQuRmlsdGVyQ29uZmlndXJhdGlvbgppbXBv
-          cnQgb3JnLmdyYWRsZS5hcGkudGFza3MuY29tcGlsZS5KYXZhQ29tcGlsZQoKcGx1Z2lucyB7CiAg
-          ICBpZCgiY29tLmFuZHJvaWQuYXBwbGljYXRpb24iKQp9Cgp2YWwgcHJlcGFyZVBpbm5lZFF1aWNr
-          SnNTb3VyY2VzID0gcm9vdFByb2plY3QudGFza3MubmFtZWQoInByZXBhcmVQaW5uZWRRdWlja0pz
-          U291cmNlcyIpCgphbmRyb2lkIHsKICAgIG5hbWVzcGFjZSA9ICJpby5sZWdhZG8uY29tcGF0LnF1
-          aWNranMuYnVuZGxlIgogICAgY29tcGlsZVNkayA9IDM2CiAgICBuZGtWZXJzaW9uID0gIjI4LjEu
-          MTMzNTY3MDkiCgogICAgZGVmYXVsdENvbmZpZyB7CiAgICAgICAgYXBwbGljYXRpb25JZCA9ICJp
-          by5sZWdhZG8uY29tcGF0LnF1aWNranMuYnVuZGxlIgogICAgICAgIG1pblNkayA9IDI0CiAgICAg
-          ICAgdGFyZ2V0U2RrID0gMzUKICAgICAgICBuZGsgewogICAgICAgICAgICBhYmlGaWx0ZXJzICs9
-          IGxpc3RPZigiYXJtNjQtdjhhIiwgImFybWVhYmktdjdhIikKICAgICAgICB9CiAgICAgICAgZXh0
-          ZXJuYWxOYXRpdmVCdWlsZCB7CiAgICAgICAgICAgIGNtYWtlIHsKICAgICAgICAgICAgICAgIGFy
-          Z3VtZW50cyArPSBsaXN0T2YoIi1EQU5EUk9JRF9TVEw9YysrX3N0YXRpYyIpCiAgICAgICAgICAg
-          ICAgICBjcHBGbGFncyArPSAiLXN0ZD1jKysxMSIKICAgICAgICAgICAgfQogICAgICAgIH0KICAg
-          IH0KCiAgICBidWlsZEZlYXR1cmVzIHsKICAgICAgICBidWlsZENvbmZpZyA9IGZhbHNlCiAgICB9
-          CgogICAgcGFja2FnaW5nIHsKICAgICAgICBqbmlMaWJzIHsKICAgICAgICAgICAgdXNlTGVnYWN5
-          UGFja2FnaW5nID0gZmFsc2UKICAgICAgICB9CiAgICB9CgogICAgY29tcGlsZU9wdGlvbnMgewog
-          ICAgICAgIHNvdXJjZUNvbXBhdGliaWxpdHkgPSBKYXZhVmVyc2lvbi5WRVJTSU9OXzFfOAogICAg
-          ICAgIHRhcmdldENvbXBhdGliaWxpdHkgPSBKYXZhVmVyc2lvbi5WRVJTSU9OXzFfOAogICAgfQoK
-          ICAgIHNvdXJjZVNldHMgewogICAgICAgIGdldEJ5TmFtZSgibWFpbiIpIHsKICAgICAgICAgICAg
-          amF2YS5kaXJlY3RvcmllcyArPSByb290UHJvamVjdC5maWxlKCJzcmMvbWFpbi9qYXZhIikuYWJz
-          b2x1dGVQYXRoCiAgICAgICAgICAgIGphdmEuZGlyZWN0b3JpZXMgKz0gcm9vdFByb2plY3QubGF5
-          b3V0LmJ1aWxkRGlyZWN0b3J5LmRpcigidXBzdHJlYW0vcXVpY2tqcy9jb21tb24vamF2YSIpCiAg
-          ICAgICAgICAgICAgICAuZ2V0KCkuYXNGaWxlLmFic29sdXRlUGF0aAogICAgICAgICAgICBqYXZh
-          LmRpcmVjdG9yaWVzICs9IHJvb3RQcm9qZWN0LmxheW91dC5idWlsZERpcmVjdG9yeS5kaXIoInVw
-          c3RyZWFtL3F1aWNranMvYW5kcm9pZC9zcmMvbWFpbi9qYXZhIikKICAgICAgICAgICAgICAgIC5n
-          ZXQoKS5hc0ZpbGUuYWJzb2x1dGVQYXRoCiAgICAgICAgICAgIGFzc2V0cy5kaXJlY3RvcmllcyAr
-          PSByb290UHJvamVjdC5sYXlvdXQuYnVpbGREaXJlY3RvcnkuZGlyKCJ1cHN0cmVhbS9saWNlbnNl
-          cyIpCiAgICAgICAgICAgICAgICAuZ2V0KCkuYXNGaWxlLmFic29sdXRlUGF0aAogICAgICAgICAg
-          ICBtYW5pZmVzdC5zcmNGaWxlKCJzcmMvbWFpbi9BbmRyb2lkTWFuaWZlc3QueG1sIikKICAgICAg
-          ICB9CiAgICB9CgogICAgc3BsaXRzIHsKICAgICAgICBhYmkgewogICAgICAgICAgICBpc0VuYWJs
-          ZSA9IHRydWUKICAgICAgICAgICAgcmVzZXQoKQogICAgICAgICAgICBpbmNsdWRlKCJhcm02NC12
-          OGEiLCAiYXJtZWFiaS12N2EiKQogICAgICAgICAgICBpc1VuaXZlcnNhbEFwayA9IGZhbHNlCiAg
-          ICAgICAgfQogICAgfQoKICAgIGV4dGVybmFsTmF0aXZlQnVpbGQgewogICAgICAgIGNtYWtlIHsK
-          ICAgICAgICAgICAgcGF0aCA9IGZpbGUoIi4uL3NyYy9tYWluL2NwcC9DTWFrZUxpc3RzLnR4dCIp
-          CiAgICAgICAgICAgIHZlcnNpb24gPSAiMy4yMi4xIgogICAgICAgIH0KICAgIH0KfQoKZGVwZW5k
-          ZW5jaWVzIHsKICAgIGNvbXBpbGVPbmx5KCJhbmRyb2lkeC5hbm5vdGF0aW9uOmFubm90YXRpb246
-          MS45LjEiKQp9Cgp0YXNrcy53aXRoVHlwZTxKYXZhQ29tcGlsZT4oKS5jb25maWd1cmVFYWNoIHsK
-          ICAgIGRlcGVuZHNPbihwcmVwYXJlUGlubmVkUXVpY2tKc1NvdXJjZXMpCn0KCnRhc2tzLmNvbmZp
-          Z3VyZUVhY2ggewogICAgaWYgKG5hbWUuc3RhcnRzV2l0aCgibWVyZ2UiKSAmJiBuYW1lLmVuZHNX
-          aXRoKCJBc3NldHMiKSkgewogICAgICAgIGRlcGVuZHNPbihwcmVwYXJlUGlubmVkUXVpY2tKc1Nv
-          dXJjZXMpCiAgICB9Cn0KCmFuZHJvaWRDb21wb25lbnRzIHsKICAgIG9uVmFyaWFudHMoc2VsZWN0
-          b3IoKS53aXRoQnVpbGRUeXBlKCJyZWxlYXNlIikpIHsgdmFyaWFudCAtPgogICAgICAgIHZhbCBh
-          cGtEaXJlY3RvcnkgPSB2YXJpYW50LmFydGlmYWN0cy5nZXQoU2luZ2xlQXJ0aWZhY3QuQVBLKQog
-          ICAgICAgIHZhbCBidWlsdEFydGlmYWN0c0xvYWRlciA9IHZhcmlhbnQuYXJ0aWZhY3RzLmdldEJ1
-          aWx0QXJ0aWZhY3RzTG9hZGVyKCkKICAgICAgICB2YWwgcGFja0RpcmVjdG9yeSA9IHJvb3RQcm9q
-          ZWN0LnJvb3REaXIucGFyZW50RmlsZS5wYXJlbnRGaWxlLnJlc29sdmUoImNvbXBhdC1wYWNrIikK
-          CiAgICAgICAgdGFza3MucmVnaXN0ZXIoInBhY2thZ2VBbmRyb2lkUXVpY2tKcyIpIHsKICAgICAg
-          ICAgICAgZ3JvdXAgPSAiY29tcGF0aWJpbGl0eSBydW50aW1lIgogICAgICAgICAgICBkZXNjcmlw
-          dGlvbiA9ICJDb3B5IEFCSS1zcGVjaWZpYyBRdWlja0pTIEFQS3MgaW50byBjb21wYXQtcGFjayB1
-          c2luZyBBR1Agb3V0cHV0IG1ldGFkYXRhIgogICAgICAgICAgICBkZXBlbmRzT24oImFzc2VtYmxl
-          UmVsZWFzZSIsIHByZXBhcmVQaW5uZWRRdWlja0pzU291cmNlcykKICAgICAgICAgICAgaW5wdXRz
-          LmRpcihhcGtEaXJlY3RvcnkpCiAgICAgICAgICAgIG91dHB1dHMuZmlsZXMoCiAgICAgICAgICAg
-          ICAgICBwYWNrRGlyZWN0b3J5LnJlc29sdmUoImNvbXBhdC1xdWlja2pzLWFuZHJvaWQtYXJtNjQt
-          djhhLmFwayIpLAogICAgICAgICAgICAgICAgcGFja0RpcmVjdG9yeS5yZXNvbHZlKCJjb21wYXQt
-          cXVpY2tqcy1hbmRyb2lkLWFybWVhYmktdjdhLmFwayIpLAogICAgICAgICAgICApCiAgICAgICAg
-          ICAgIGRvTGFzdCB7CiAgICAgICAgICAgICAgICB2YWwgYnVpbHRBcnRpZmFjdHMgPSBidWlsdEFy
-          dGlmYWN0c0xvYWRlci5sb2FkKGFwa0RpcmVjdG9yeS5nZXQoKSkKICAgICAgICAgICAgICAgICAg
-          ICA/OiBlcnJvcigiQUdQIGRpZCBub3QgcHVibGlzaCByZWxlYXNlIEFQSyBtZXRhZGF0YSIpCiAg
-          ICAgICAgICAgICAgICBwYWNrRGlyZWN0b3J5Lm1rZGlycygpCiAgICAgICAgICAgICAgICB2YWwg
-          b3V0cHV0TmFtZXMgPSBtdXRhYmxlU2V0T2Y8U3RyaW5nPigpCiAgICAgICAgICAgICAgICBmb3Ig
-          KGFydGlmYWN0IGluIGJ1aWx0QXJ0aWZhY3RzLmVsZW1lbnRzKSB7CiAgICAgICAgICAgICAgICAg
-          ICAgdmFsIGFiaSA9IGFydGlmYWN0LmZpbHRlcnMuc2luZ2xlT3JOdWxsIHsKICAgICAgICAgICAg
-          ICAgICAgICAgICAgaXQuZmlsdGVyVHlwZSA9PSBGaWx0ZXJDb25maWd1cmF0aW9uLkZpbHRlclR5
-          cGUuQUJJCiAgICAgICAgICAgICAgICAgICAgfT8uaWRlbnRpZmllciA/OiBlcnJvcigiUmVsZWFz
-          ZSBBUEsgaXMgbWlzc2luZyBpdHMgQUJJIGZpbHRlcjogJHthcnRpZmFjdC5vdXRwdXRGaWxlfSIp
-          CiAgICAgICAgICAgICAgICAgICAgdmFsIG91dHB1dE5hbWUgPSB3aGVuIChhYmkpIHsKICAgICAg
-          ICAgICAgICAgICAgICAgICAgImFybTY0LXY4YSIgLT4gImNvbXBhdC1xdWlja2pzLWFuZHJvaWQt
-          YXJtNjQtdjhhLmFwayIKICAgICAgICAgICAgICAgICAgICAgICAgImFybWVhYmktdjdhIiAtPiAi
-          Y29tcGF0LXF1aWNranMtYW5kcm9pZC1hcm1lYWJpLXY3YS5hcGsiCiAgICAgICAgICAgICAgICAg
-          ICAgICAgIGVsc2UgLT4gZXJyb3IoIlVuZXhwZWN0ZWQgQW5kcm9pZCBRdWlja0pTIEFCSSBvdXRw
-          dXQ6ICRhYmkiKQogICAgICAgICAgICAgICAgICAgIH0KICAgICAgICAgICAgICAgICAgICBhcnRp
-          ZmFjdC5wYXRoLnRvRmlsZSgpLmNvcHlUbyhwYWNrRGlyZWN0b3J5LnJlc29sdmUob3V0cHV0TmFt
-          ZSksIG92ZXJ3cml0ZSA9IHRydWUpCiAgICAgICAgICAgICAgICAgICAgb3V0cHV0TmFtZXMgKz0g
-          b3V0cHV0TmFtZQogICAgICAgICAgICAgICAgfQogICAgICAgICAgICAgICAgY2hlY2sob3V0cHV0
-          TmFtZXMgPT0gc2V0T2YoCiAgICAgICAgICAgICAgICAgICAgImNvbXBhdC1xdWlja2pzLWFuZHJv
-          aWQtYXJtNjQtdjhhLmFwayIsCiAgICAgICAgICAgICAgICAgICAgImNvbXBhdC1xdWlja2pzLWFu
-          ZHJvaWQtYXJtZWFiaS12N2EuYXBrIiwKICAgICAgICAgICAgICAgICkpIHsgIkV4cGVjdGVkIGV4
-          YWN0bHkgYXJtNjQtdjhhIGFuZCBhcm1lYWJpLXY3YSBBUEtzLCBnb3QgJG91dHB1dE5hbWVzIiB9
-          CiAgICAgICAgICAgIH0KICAgICAgICB9CiAgICB9Cn0K
-          ARCHIVE_BASE64
-
-          while read -r expected file; do
-            actual="$(git hash-object "$file")"
-            if test "$actual" != "$expected"; then
-              echo "::error::Archive source mismatch: $file ($actual != $expected)"
-              exit 1
-            fi
-            echo "Archive source verified: $file"
-          done <<'ARCHIVE_BLOBS'
-          481415f2dccc6c3bdf8c54417f8e59027df26a4a .github/workflows/compat-pack.yml
-          3ac9fb33ae66b90eba3cf7d92692a53d53f8d87d app/build.gradle.kts
-          e1924f51707395dddceefc756705b87fb08bb9db compat/quickjs/android/build.gradle.kts
-          7481bac200e244eab7e63ad4b521c86edbd965ff compat/quickjs/jvm/build.gradle.kts
-          92bd8a15ff6e7212c4221e6a3d5bc60e6ae3eb3e compat/quickjs/settings.gradle.kts
-          0a2219360419a050796420272b75248ed006e865 compat/quickjs/toolchains/llvm-mingw.cmake
-          ARCHIVE_BLOBS
-
-          test "$(git ls-files | wc -l | tr -d ' ')" -eq 3105
-          changed="$(git diff --name-only "$base_revision")"
-          test "$(printf '%s\n' "$changed" | wc -l | tr -d ' ')" -eq 6
-          printf 'Verified archive snapshot files:\n%s\n' "$changed"
+          # The supplied legado-3.27.010112.zip is exactly this upstream tree
+          # (3,113 tracked files, verified offline with zero differing blobs).
+          # Fetch the immutable commit directly so a moving branch cannot alter
+          # the build inputs.
+          snapshot=6a3dec60edbceba32ffbd7197294ce58bad9cae7
+          git fetch --no-tags --depth=1 \
+            https://github.com/huajideshutiao/legado.git "$snapshot"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$snapshot"
+          test "$(git ls-files | wc -l | tr -d ' ')" -eq 3113
+          test -f desktop/build.gradle.kts
+          echo "Source snapshot verified: $snapshot ($(git ls-files | wc -l | tr -d ' ') files)"
 
       - name: Stage Intel x86_64 SQLite native library
         env:
           SQLITE_MAVEN_BASE: https://dl.google.com/dl/android/maven2/androidx/sqlite/sqlite-bundled-jvm
         run: |
           set -euo pipefail
-          # androidx.sqlite 2.7.0 is required by Room 3.0.1, but its bundled
-          # JVM artifact dropped the macOS x86_64 native library. Restore the
-          # x86_64 slice from the official 2.6.2 artifact in a local Maven
-          # overlay; the 2.7.0 Java/JNI ABI is unchanged.
+          # androidx.sqlite 2.7.1 is used by Room 3.0.3, but its bundled JVM
+          # artifact omits the macOS x86_64 native library. Restore the
+          # official 2.6.2 x86_64 slice in a local Maven overlay; the packaged
+          # SQLite smoke test below verifies the JNI ABI against the new driver.
           maven_dir="$RUNNER_TEMP/legado-intel-maven"
-          version_dir="$maven_dir/androidx/sqlite/sqlite-bundled-jvm/2.7.0"
+          version_dir="$maven_dir/androidx/sqlite/sqlite-bundled-jvm/2.7.1"
           stage_dir="$RUNNER_TEMP/legado-sqlite-stage"
           mkdir -p "$version_dir" "$stage_dir"
           curl -fsSL --retry 3 --retry-delay 2 \
-            "$SQLITE_MAVEN_BASE/2.7.0/sqlite-bundled-jvm-2.7.0.jar" \
-            -o "$stage_dir/sqlite-bundled-jvm-2.7.0-original.jar"
+            "$SQLITE_MAVEN_BASE/2.7.1/sqlite-bundled-jvm-2.7.1.jar" \
+            -o "$stage_dir/sqlite-bundled-jvm-2.7.1-original.jar"
           curl -fsSL --retry 3 --retry-delay 2 \
-            "$SQLITE_MAVEN_BASE/2.7.0/sqlite-bundled-jvm-2.7.0.pom" \
-            -o "$version_dir/sqlite-bundled-jvm-2.7.0.pom"
+            "$SQLITE_MAVEN_BASE/2.7.1/sqlite-bundled-jvm-2.7.1.pom" \
+            -o "$version_dir/sqlite-bundled-jvm-2.7.1.pom"
           curl -fsSL --retry 3 --retry-delay 2 \
             "$SQLITE_MAVEN_BASE/2.6.2/sqlite-bundled-jvm-2.6.2.jar" \
             -o "$stage_dir/sqlite-bundled-jvm-2.6.2.jar"
@@ -180,14 +73,14 @@ jobs:
 
           stage = Path(os.environ["SQLITE_STAGE"])
           version_dir = Path(os.environ["SQLITE_VERSION_DIR"])
-          original = stage / "sqlite-bundled-jvm-2.7.0-original.jar"
+          original = stage / "sqlite-bundled-jvm-2.7.1-original.jar"
           donor = stage / "sqlite-bundled-jvm-2.6.2.jar"
-          patched = version_dir / "sqlite-bundled-jvm-2.7.0.jar"
+          patched = version_dir / "sqlite-bundled-jvm-2.7.1.jar"
 
           def sha256(path):
               return hashlib.sha256(path.read_bytes()).hexdigest()
 
-          assert sha256(original) == "66e531b5bf45c8c47d8ca443642588577ff027e610b3fb8b6500a0958f4f12e4"
+          assert sha256(original) == "ced6f3d8433a7091745c294f1e4bd7f17434986d81dfd2145147cd571b167251"
           assert sha256(donor) == "e61efb0647288b486e595950724cc53c4f15eeeca03ce2184751d02de3cfaa17"
           entry = "natives/osx_x64/libsqliteJni.dylib"
           with zipfile.ZipFile(donor) as archive:
@@ -261,7 +154,7 @@ jobs:
           dmg="$(find desktop/build/compose/binaries -type f -name '*.dmg' -print -quit)"
           test -n "$dmg"
           mkdir -p dist
-          output="dist/Legado-macOS-Intel-x64.dmg"
+          output="dist/Legado-macOS-Intel-x64-${APP_VERSION}.dmg"
           cp "$dmg" "$output"
 
           mountpoint="$RUNNER_TEMP/legado-intel-dmg"
@@ -273,6 +166,9 @@ jobs:
           app="$(find "$mountpoint" -maxdepth 3 -type d -name '*.app' -print -quit)"
           test -n "$app"
           echo "Application bundle: $app"
+          bundled_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          echo "Bundled version: $bundled_version"
+          test "$bundled_version" = "$APP_VERSION"
           executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
           launcher="$app/Contents/MacOS/$executable"
           runtime_java="$(find "$app/Contents/runtime" -type f -name java -perm -111 -print -quit)"
@@ -359,13 +255,13 @@ jobs:
 
           hdiutil detach "$mountpoint" >/dev/null
           trap - EXIT
-          (cd dist && shasum -a 256 'Legado-macOS-Intel-x64.dmg' > SHA256SUMS.txt)
+          (cd dist && shasum -a 256 "Legado-macOS-Intel-x64-${APP_VERSION}.dmg" > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Upload Intel DMG
         uses: actions/upload-artifact@v6
         with:
-          name: legado-macos-intel-x64
+          name: legado-macos-intel-x64-3.27.010112
           path: dist/*
           if-no-files-found: error
           retention-days: 14

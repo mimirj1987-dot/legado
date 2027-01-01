@@ -171,13 +171,40 @@ jobs:
           test "$bundled_version" = "$APP_VERSION"
           executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
           launcher="$app/Contents/MacOS/$executable"
-          runtime_java="$(find "$app/Contents/runtime" -type f -name java -perm -111 -print -quit)"
-          quickjs="$(find "$app" -type f -name liblegado_quickjs.dylib -print -quit)"
-          sqlite_jar="$(find "$app" -type f -name 'sqlite-bundled-jvm*.jar' -print -quit)"
-          test -x "$launcher"
-          test -x "$runtime_java"
-          test -f "$quickjs"
-          test -f "$sqlite_jar"
+          runtime_java="$(find "$app" -type f -name java -print -quit)"
+          if test -z "$runtime_java"; then
+            runtime_java="$(find "$app" -name java -print -quit)"
+          fi
+          quickjs="$(find "$app" -type f -name 'liblegado_quickjs.dylib' -print -quit)"
+          sqlite_jar=""
+          while IFS= read -r candidate; do
+            if unzip -Z1 "$candidate" 2>/dev/null | grep -qx 'natives/osx_x64/libsqliteJni.dylib'; then
+              sqlite_jar="$candidate"
+              break
+            fi
+          done < <(find "$app" -type f -name '*.jar' -print)
+
+          if test -z "$launcher" || test ! -x "$launcher"; then
+            echo "::error::Application launcher is missing or not executable: $launcher"
+            find "$app/Contents/MacOS" -maxdepth 1 -exec ls -ld {} + || true
+            exit 1
+          fi
+          if test -z "$runtime_java" || test ! -x "$runtime_java"; then
+            echo "::error::Packaged Java launcher is missing or not executable: ${runtime_java:-<not found>}"
+            find "$app/Contents/runtime" -maxdepth 6 \( -name java -o -name 'libjli*' \) -exec ls -ld {} + 2>/dev/null || true
+            exit 1
+          fi
+          if test -z "$quickjs" || test ! -f "$quickjs"; then
+            echo "::error::Packaged QuickJS library is missing"
+            find "$app" -type f -name '*.dylib' -print || true
+            exit 1
+          fi
+          if test -z "$sqlite_jar"; then
+            echo "::error::No packaged jar contains natives/osx_x64/libsqliteJni.dylib"
+            find "$app" -type f -name '*sqlite*.jar' -print || true
+            exit 1
+          fi
+          ls -l "$launcher" "$runtime_java" "$quickjs" "$sqlite_jar"
           sqlite_native="$RUNNER_TEMP/sqliteJni-x64.dylib"
           unzip -p "$sqlite_jar" natives/osx_x64/libsqliteJni.dylib > "$sqlite_native"
           test -s "$sqlite_native"

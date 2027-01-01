@@ -75,10 +75,14 @@ jobs:
           grep -q 'runs-on: ubuntu-24.04-arm' .github/workflows/ios.yml
 
           git add -A
-          git commit -m "feat(upgrade): rebase legado 3.27.010112 on iOS TTS voice selection and orientation lock"
+          if git diff --cached --quiet; then
+            echo "master already contains the upgraded tree; reusing $(git rev-parse --short HEAD)"
+          else
+            git commit -m "feat(upgrade): rebase legado 3.27.010112 on iOS TTS voice selection and orientation lock"
+            git --no-pager show --stat --oneline HEAD
+            git --no-pager diff --name-only HEAD^ HEAD | grep -q '^\.github/' && { echo "unexpected workflow change"; exit 1; } || true
+          fi
           echo "FINAL_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          git --no-pager show --stat --oneline HEAD
-          git --no-pager diff --name-only HEAD^ HEAD | grep -q '^\.github/' && { echo "unexpected workflow change"; exit 1; } || true
           git push origin "HEAD:refs/heads/$TARGET_BRANCH" --force
 
       - name: Fast-forward master to the upgraded tree

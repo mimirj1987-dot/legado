@@ -242,6 +242,9 @@ jobs:
           export TMPDIR="/work/workspace/build/idroid-tmp"
           export LANG="en_US.UTF-8"
           export CI="true"
+          # XcodeGen 通过 USER/LOGNAME 生成 XCUserData；iDroid 的 launchd 环境默认不带这两个变量。
+          export USER="${USER:-runner}"
+          export LOGNAME="${LOGNAME:-runner}"
           export GIT_CONFIG_COUNT=1
           export GIT_CONFIG_KEY_0="safe.directory"
           export GIT_CONFIG_VALUE_0="*"

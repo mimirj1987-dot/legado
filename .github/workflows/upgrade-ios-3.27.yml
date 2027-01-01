@@ -72,7 +72,7 @@ jobs:
           grep -q 'UIInterfaceOrientationPortraitUpsideDown' iosApp/Info.plist
           grep -q 'UIInterfaceOrientationPortraitUpsideDown' iosApp/project.yml
           grep -q 'optimized = false' ui/build.gradle.kts
-          grep -q 'runs-on: xcode-27' .github/workflows/ios.yml
+          grep -q 'runs-on: ubuntu-24.04-arm' .github/workflows/ios.yml
 
           git add -A
           git commit -m "feat(upgrade): rebase legado 3.27.010112 on iOS TTS voice selection and orientation lock"

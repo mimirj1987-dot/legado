@@ -1,6 +1,9 @@
 package io.legado.desktop.tts
 
+import io.legado.app.constant.PreferKey
+import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.help.tts.SystemTtsEngine
+import io.legado.app.help.tts.SystemTtsVoice
 import io.legado.app.utils.ignoreError
 import io.legado.app.help.tts.TtsProgressListener
 import java.util.concurrent.atomic.AtomicBoolean
@@ -66,6 +69,12 @@ class DesktopSystemTtsEngine : SystemTtsEngine {
 
     @Volatile private var rateMultiplier: Float = 1.0f
 
+    /** 上次同步到后端的语音偏好；null 表示系统默认。 */
+    @Volatile private var appliedVoicePreference: String? = null
+
+    /** 是否已把共享偏好同步到后端（空偏好也要执行一次，确保使用系统默认）。 */
+    @Volatile private var voicePreferenceApplied: Boolean = false
+
     private val listeners = io.legado.app.help.tts.TtsProgressListenerRegistry()
 
     /** 最后一次朗读的文本与 id, 供不支持真暂停的后端 resume 时重读。 */
@@ -92,6 +101,13 @@ class DesktopSystemTtsEngine : SystemTtsEngine {
             rateMultiplier = value.coerceIn(0.5f, 2.0f)
         }
 
+    /**
+     * 桌面后端都支持枚举音色，朗读设置据此显示 App 内语音选择入口。
+     * 无可用后端时返回 false，让界面保持不可用状态而不是展示空框架。
+     */
+    override val supportsVoiceSelection: Boolean
+        get() = backend() != null
+
     override fun registerProgressListener(
         listener: TtsProgressListener,
         utteranceIdPrefix: String?,
@@ -106,6 +122,7 @@ class DesktopSystemTtsEngine : SystemTtsEngine {
         if (shutdown.get()) return false
         val engine = backend()
         if (engine == null) return false
+        applyVoicePreference(engine)
         lastText = text
         lastUtteranceId = utteranceId
         pausedField = false
@@ -138,6 +155,7 @@ class DesktopSystemTtsEngine : SystemTtsEngine {
         val text = lastText ?: return
         val id = lastUtteranceId ?: return
         speakingField = true
+        applyVoicePreference(engine)
         engine.speak(text, rateMultiplier, id, backendListener)
     }
 
@@ -158,8 +176,27 @@ class DesktopSystemTtsEngine : SystemTtsEngine {
 
     // ===== 音色 (供设置界面) =====
 
-    /** 当前平台可选音色; 无后端或后端不支持时为空。 */
-    fun availableVoices(): List<DesktopTtsVoice> = backend()?.voices().orEmpty()
+    /** 当前平台可选音色（桌面原生类型）; 无后端或后端不支持时为空。 */
+    fun availableDesktopVoices(): List<DesktopTtsVoice> = backend()?.voices().orEmpty()
+
+    /**
+     * 共享 UI 的语音列表。各桌面后端的语言标记可能为空，统一转为空串，
+     * 由 UI 只展示可用的语言与标识，避免出现无意义的占位符。
+    */
+    override fun availableVoices(): List<SystemTtsVoice> =
+        availableDesktopVoices()
+            .asSequence()
+            .filter { it.id.isNotBlank() && it.name.isNotBlank() }
+            .distinctBy { it.id }
+            .map { voice ->
+                SystemTtsVoice(
+                    id = voice.id,
+                    name = voice.name,
+                    language = voice.locale.orEmpty(),
+                )
+            }
+            .sortedWith(compareBy<SystemTtsVoice>({ it.language }, { it.name }, { it.id }))
+            .toList()
 
     /** 选择音色, null 恢复系统默认。 */
     fun selectVoice(voiceId: String?): Boolean = backend()?.selectVoice(voiceId) ?: false
@@ -183,6 +220,28 @@ class DesktopSystemTtsEngine : SystemTtsEngine {
     }
 
     // ===== 内部 =====
+
+    /**
+     * 把 App 内保存的系统语音偏好同步到当前后端，只在偏好变化时重设。
+     *
+     * 未选择时恢复系统默认；偏好中的语音已卸载或后端拒绝选择时也回退系统默认，
+     * 避免因一个失效的语音标识导致整段朗读无法出声。失败结果按偏好值缓存，
+     * 同一设置下不反复触发系统枚举/COM 调用；下次修改设置或重启时会重新尝试。
+     */
+    @Synchronized
+    private fun applyVoicePreference(engine: DesktopTtsBackend) {
+        val preferred = PreferenceProviders.get()
+            .getString(PreferKey.ttsVoice, "")
+            .trim()
+            .ifEmpty { null }
+        if (voicePreferenceApplied && preferred == appliedVoicePreference) return
+        val selected = preferred != null && engine.selectVoice(preferred)
+        if (!selected) {
+            engine.selectVoice(null)
+        }
+        appliedVoicePreference = preferred
+        voicePreferenceApplied = true
+    }
 
     /** 把后端事件适配到 [TtsProgressListener]; 后端保证每段恰好一次终止事件。 */
     private val backendListener = object : TtsBackendListener {

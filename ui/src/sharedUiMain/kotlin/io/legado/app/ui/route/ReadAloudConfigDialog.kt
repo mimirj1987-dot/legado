@@ -117,7 +117,7 @@ private fun ReadAloudConfigContent(
     var showSpeakEngineDialog by remember { mutableStateOf(false) }
     var showTtsUrlInput by remember { mutableStateOf(false) }
 
-    // 系统语音选择：只在平台引擎支持枚举时出现（当前 iOS），实时枚举设备上已安装的语音
+    // 系统语音选择：只在平台引擎支持枚举时出现（iOS / 桌面端），实时枚举设备上已安装的语音
     val ttsEngine = remember { TtsEngineProvider.get() }
     val supportsSystemVoice = ttsEngine?.supportsVoiceSelection == true
     var systemVoices by remember(ttsEngine) {

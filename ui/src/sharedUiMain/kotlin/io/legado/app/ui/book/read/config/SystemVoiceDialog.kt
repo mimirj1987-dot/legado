@@ -94,7 +94,11 @@ fun SystemVoiceDialog(
                         // 同名同语言的普通/增强音质会共用 name，副标题带上 language 与完整
                         // identifier，保证用户能区分并指定到"具体那一个"语音。
                         title = voice.name,
-                        summary = "${voice.language} · ${voice.id}",
+                        summary = if (voice.language.isBlank()) {
+                            voice.id
+                        } else {
+                            "${voice.language} · ${voice.id}"
+                        },
                         checked = voice.id == selected,
                         onSelect = {
                             selected = voice.id

@@ -102,7 +102,7 @@ fun ReadAloudConfigScreen(
                 summary = speakEngineSummary,
                 onClick = onTtsEngine,
             )
-            // 系统语音选择只在平台引擎支持枚举时出现（当前为 iOS）；Android 等平台保持原样
+            // 系统语音选择只在平台引擎支持枚举时出现（iOS / 桌面端）；Android 等平台保持原样
             if (onSystemVoice != null) {
                 preference(
                     title = titleSystemVoice,

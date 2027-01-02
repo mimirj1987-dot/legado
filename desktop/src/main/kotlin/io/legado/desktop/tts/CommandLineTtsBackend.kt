@@ -58,6 +58,13 @@ abstract class CommandLineTtsBackend : DesktopTtsBackend {
     }
 
     override fun selectVoice(voiceId: String?): Boolean {
+        if (voiceId == null) {
+            selectedVoiceField = null
+            return true
+        }
+        // 命令行的 `-v`/`-y` 对失效名称不会自动回退到系统默认；先按后端枚举结果
+        // 校验，未知标识交给上层回退 null，避免保存过时偏好后每次朗读都失败。
+        if (voices().none { it.id == voiceId }) return false
         selectedVoiceField = voiceId
         return true
     }

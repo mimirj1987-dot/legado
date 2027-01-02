@@ -19,27 +19,23 @@ jobs:
     env:
       APP_VERSION: 3.27.010112
     steps:
-      - name: Checkout fork workflow
+      - name: Checkout source
         uses: actions/checkout@v5
         with:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Checkout exact upstream source snapshot
+      - name: Verify desktop TTS voice selection wiring
         run: |
           set -euo pipefail
-          # The supplied legado-3.27.010112.zip is exactly this upstream tree
-          # (3,113 tracked files, verified offline with zero differing blobs).
-          # Fetch the immutable commit directly so a moving branch cannot alter
-          # the build inputs.
-          snapshot=6a3dec60edbceba32ffbd7197294ce58bad9cae7
-          git fetch --no-tags --depth=1 \
-            https://github.com/huajideshutiao/legado.git "$snapshot"
-          git checkout --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = "$snapshot"
-          test "$(git ls-files | wc -l | tr -d ' ')" -eq 3113
-          test -f desktop/build.gradle.kts
-          echo "Source snapshot verified: $snapshot ($(git ls-files | wc -l | tr -d ' ') files)"
+          engine=desktop/src/main/kotlin/io/legado/desktop/tts/DesktopSystemTtsEngine.kt
+          dialog=ui/src/sharedUiMain/kotlin/io/legado/app/ui/book/read/config/SystemVoiceDialog.kt
+          grep -q 'override val supportsVoiceSelection' "$engine"
+          grep -q 'override fun availableVoices' "$engine"
+          grep -q 'PreferKey.ttsVoice' "$engine"
+          test -f "$dialog"
+          grep -q 'SystemVoiceDialog' ui/src/sharedUiMain/kotlin/io/legado/app/ui/route/ReadAloudConfigDialog.kt
+          echo "Desktop TTS voice selection wiring verified at $(git rev-parse HEAD)"
 
       - name: Stage Intel x86_64 SQLite native library
         env:
@@ -154,7 +150,7 @@ jobs:
           dmg="$(find desktop/build/compose/binaries -type f -name '*.dmg' -print -quit)"
           test -n "$dmg"
           mkdir -p dist
-          output="dist/Legado-macOS-Intel-x64-${APP_VERSION}.dmg"
+          output="dist/Legado-macOS-Intel-x64-${APP_VERSION}-TTS.dmg"
           cp "$dmg" "$output"
 
           mountpoint="$RUNNER_TEMP/legado-intel-dmg"
@@ -289,13 +285,13 @@ jobs:
 
           hdiutil detach "$mountpoint" >/dev/null
           trap - EXIT
-          (cd dist && shasum -a 256 "Legado-macOS-Intel-x64-${APP_VERSION}.dmg" > SHA256SUMS.txt)
+          (cd dist && shasum -a 256 "Legado-macOS-Intel-x64-${APP_VERSION}-TTS.dmg" > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Upload Intel DMG
         uses: actions/upload-artifact@v6
         with:
-          name: legado-macos-intel-x64-3.27.010112
+          name: legado-macos-intel-x64-3.27.010112-tts
           path: dist/*
           if-no-files-found: error
           retention-days: 14
